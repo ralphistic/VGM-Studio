@@ -1,0 +1,124 @@
+import Foundation
+
+// Strict first editing subset: Genesis VGM, one YM2612 channel at a time.
+struct FMNote: Identifiable, Codable {
+    let id: Int
+    let channel: Int
+    let start: Int
+    let end: Int
+    let pitch: Double
+    let patch: [Int]
+    var shift = 0
+    var offset = 0
+}
+struct FMScore {
+    let notes: [FMNote]
+    let clock: Int
+    let duration: Int
+    static func parse(_ data: Data) throws -> FMScore {
+        let b = [UInt8](data)
+        func fail(_ s: String) -> PlaybackError { PlaybackError(message: s) }
+        guard b.count >= 64, Array(b.prefix(4)) == [86,103,109,32] else { throw fail("Editor currently supports uncompressed Genesis VGM") }
+        func u32(_ p: Int) -> Int { (0..<4).reduce(0) { $0 | Int(b[p+$1]) << ($1*8) } }
+        let end = u32(4)+4, clock = u32(44)
+        guard end <= b.count, end >= 64, clock > 0, clock < 20_000_000 else { throw fail("Unsupported VGM header or FM clock") }
+        var p = u32(8) >= 0x150 && u32(52) != 0 ? 52+u32(52) : 64
+        guard p >= 64, p < end else { throw fail("Invalid VGM offset") }
+        var t = 0, high = 0
+        var regs = Array(repeating: Array(repeating: 0, count: 256), count: 2)
+        var freq = Array(repeating: 0, count: 6)
+        var active = [Int: FMNote]()
+        var notes = [FMNote]()
+        func take() throws -> Int { guard p < end else { throw fail("Truncated VGM") }; defer { p += 1 }; return Int(b[p]) }
+        func finish(_ c: Int) {
+            if let n = active.removeValue(forKey: c), t > n.start {
+                notes.append(FMNote(id:n.id,channel:c,start:n.start,end:t,pitch:n.pitch,patch:n.patch))
+            }
+        }
+        var nextID = 0
+        while p < end && t < 44100*60 {
+            let op = try take()
+            switch op {
+            case 0x66:
+                for c in 0..<6 { finish(c) }
+                return FMScore(notes:notes.sorted{$0.start < $1.start},clock:clock,duration:t)
+            case 0x52,0x53:
+                let port = op-0x52, r = try take(), x = try take()
+                regs[port][r] = x
+                if (0xa4...0xa6).contains(r) { high = x & 63 }
+                if (0xa0...0xa2).contains(r) { freq[port*3+r-0xa0] = (high << 8)|x }
+                if port == 0 && r == 0x2b && x & 128 != 0 { finish(5) }
+                if port == 0 && r == 0x28 {
+                    let raw = x & 7
+                    if raw == 3 || raw == 7 { continue }
+                    let c = (raw/4)*3+raw%4
+                    if x & 240 == 0 { finish(c); continue }
+                    if active[c] != nil || (c == 5 && regs[0][0x2b] & 128 != 0) { continue }
+                    let f = freq[c], hz = Double(f & 2047)*pow(2,Double((f>>11)-1))*Double(clock)/(144*1048576)
+                    if hz <= 0 { continue }
+                    let bank = c/3, ch = c%3
+                    var patch = [Int]()
+                    for base in stride(from:0x30,through:0x90,by:16) {
+                        for slot in [0,4,8,12] { patch.append(regs[bank][base+slot+ch]) }
+                    }
+                    patch += [regs[bank][0xb0+ch],regs[bank][0xb4+ch]]
+                    active[c] = FMNote(id:nextID,channel:c,start:t,end:t,pitch:69+12*log2(hz/440),patch:patch)
+                    nextID += 1
+                }
+            case 0x50,0x4f: _ = try take()
+            case 0x61: let lo = try take(); t += lo | (try take()<<8)
+            case 0x62: t += 735
+            case 0x63: t += 882
+            case 0x70...0x7f: t += op-0x6f
+            case 0x80...0x8f: t += op&15
+            case 0xe0: for _ in 0..<4 { _ = try take() }
+            case 0x67:
+                guard try take() == 0x66 else { throw fail("Invalid data block") }
+                _ = try take()
+                guard p+4 <= end else { throw fail("Truncated block") }
+                let n = u32(p); p += 4
+                guard n <= end-p else { throw fail("Truncated block") }; p += n
+            default: throw fail(String(format:"Unsupported editor command %02X",op))
+            }
+        }
+        t = min(t,44100*60)
+        for c in 0..<6 { finish(c) }
+        return FMScore(notes:notes.sorted{$0.start < $1.start},clock:clock,duration:t)
+    }
+    func audition(channel: Int, edited: [FMNote]) throws -> Data {
+        // Rebuild a single FM voice as a standard VGM and use the same GME core.
+        // Static note-start patches; pitch automation is intentionally not reconstructed yet.
+        var events = [(Int,Int,Int)]()
+        var lastEnd = 0
+        let selected = edited.filter{$0.channel == channel}.sorted{$0.start+$0.offset < $1.start+$1.offset}
+        for n in selected {
+            let start = max(0,n.start+n.offset), end = max(start+1,n.end+n.offset)
+            guard start >= lastEnd else { throw PlaybackError(message:"Overlapping notes on this monophonic channel") }
+            lastEnd = end
+            let hz = 440*pow(2,(n.pitch+Double(n.shift)-69)/12)
+            var best = (Double.infinity,0,0)
+            for block in 0..<8 {
+                let f = Int((hz*144*1048576/(Double(clock)*pow(2,Double(block-1)))).rounded())
+                if (1...2047).contains(f) {
+                    let err = abs(Double(f)*Double(clock)*pow(2,Double(block-1))/(144*1048576)-hz)
+                    if err < best.0 { best = (err,block,f) }
+                }
+            }
+            guard best.0.isFinite else { throw PlaybackError(message:"Pitch outside FM range") }
+            var i = 0
+            for base in stride(from:0x30,through:0x90,by:16) {
+                for slot in [0,4,8,12] { events.append((start,base+slot,n.patch[i])); i += 1 }
+            }
+            events += [(start,0xb0,n.patch[28]),(start,0xb4,n.patch[29]|192),(start,0xa4,(best.1<<3)|(best.2>>8)),(start,0xa0,best.2&255),(start,0x28,240),(end,0x28,0)]
+        }
+        var bytes = [UInt8](repeating:0,count:64)
+        func put(_ p:Int,_ v:Int) { for i in 0..<4 { bytes[p+i] = UInt8(truncatingIfNeeded:v>>(i*8)) } }
+        bytes.replaceSubrange(0..<4,with:[86,103,109,32]); put(8,0x150); put(44,clock); put(52,12)
+        var t = 0
+        func wait(_ until:Int) { while t < until { let n = min(65535,until-t); bytes += [0x61,UInt8(n&255),UInt8(n>>8)]; t += n } }
+        for (tick,r,v) in events { wait(tick); bytes += [0x52,UInt8(r),UInt8(v)] }
+        wait(min(44100*60,max(lastEnd+4410,duration))); bytes.append(0x66)
+        put(24,t); put(4,bytes.count-4)
+        return Data(bytes)
+    }
+}
