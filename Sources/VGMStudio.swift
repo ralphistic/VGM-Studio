@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 import Combine
+import UIKit
 
 struct PlaybackError: LocalizedError {
     let message: String
@@ -80,7 +81,7 @@ func render(_ url: URL) throws -> RenderResult {
     @Published var duration = 0.0
     @Published var score: FMScore?
     @Published var editorMessage: String?
-    @Published var sourceData: Data?
+    @Published var importStatus = "Ready"
     @Published var editedPreview = false
     private var originalOutput: URL?
 
@@ -90,14 +91,24 @@ func render(_ url: URL) throws -> RenderResult {
         busy = true
         defer { busy = false }
         error = nil
+        importStatus = "Reading selected file…"
         audio?.pause()
         playing = false
         do {
             let (result, parsed, editorError) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?) in
-                let result = try render(url)
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do { return (result, try FMScore.parse(Data(contentsOf: url)), nil) }
+                let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
+                defer { try? FileManager.default.removeItem(at: local) }
+                var coordinationError: NSError?
+                var copyError: Error?
+                NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+                    do { try FileManager.default.copyItem(at: readable, to: local) } catch { copyError = error }
+                }
+                if let coordinationError { throw coordinationError }
+                if let copyError { throw copyError }
+                let result = try render(local)
+                do { return (result, try FMScore.parse(Data(contentsOf: local)), nil) }
                 catch { return (result, nil, error.localizedDescription) }
             }.value
             do {
@@ -117,11 +128,12 @@ func render(_ url: URL) throws -> RenderResult {
                 filename = url.lastPathComponent
                 duration = next.duration
                 position = 0
+                importStatus = "Loaded"
             } catch {
                 try? FileManager.default.removeItem(at: result.url)
                 throw error
             }
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
     func audition(channel: Int, notes: [FMNote]) async {
         guard !busy, let score else { return }
@@ -179,6 +191,7 @@ func render(_ url: URL) throws -> RenderResult {
 struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
+    @State private var pickerStatus = "Choose a music file"
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
     var body: some View {
         NavigationStack {
@@ -186,6 +199,7 @@ struct StudioView: View {
                 Section("Source") {
                     Button { importing = true } label: { Label("Open VGM / VGZ / SPC", systemImage: "folder") }.disabled(player.busy)
                     Text(player.filename).font(.subheadline)
+                    Text(player.busy ? player.importStatus : pickerStatus).font(.caption).foregroundStyle(.secondary)
                     if player.busy { ProgressView("Decoding preview…") }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
@@ -211,11 +225,40 @@ struct StudioView: View {
                     ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in Text("\(index + 1). \(name)") }
                 }
             }.navigationTitle("VGM Studio")
-        }.fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            switch result {
-            case .success(let url): Task { await player.load(url) }
-            case .failure(let error): player.error = error.localizedDescription
+        }.sheet(isPresented: $importing) {
+            MusicDocumentPicker { result in
+                importing = false
+                switch result {
+                case .success(let url):
+                    pickerStatus = "Selected: " + url.lastPathComponent
+                    Task { await player.load(url) }
+                case .failure(let error):
+                    pickerStatus = error.localizedDescription
+                }
             }
         }.onReceive(timer) { _ in player.sync() }
+    }
+}
+
+struct MusicDocumentPicker: UIViewControllerRepresentable {
+    let completion: (Result<URL, Error>) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(completion: completion) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let completion: (Result<URL, Error>) -> Void
+        init(completion: @escaping (Result<URL, Error>) -> Void) { self.completion = completion }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { completion(.failure(PlaybackError(message: "No file returned by picker"))); return }
+            completion(.success(url))
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            completion(.failure(PlaybackError(message: "Selection cancelled")))
+        }
     }
 }
