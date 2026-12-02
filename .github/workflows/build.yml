@@ -1,0 +1,30 @@
+name: Build iOS preview
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Build pinned playback core
+        run: |
+          mkdir -p vendor
+          git clone https://github.com/libgme/game-music-emu.git vendor/gme
+          git -C vendor/gme checkout e5088858f504c200a65b798fa9553dabff089458
+          cmake -S vendor/gme -B vendor/build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
+          cmake --build vendor/build --config Release --parallel 3
+          test -f vendor/build/gme/libgme.a
+      - name: Compile and package
+        run: |
+          xcodegen generate
+          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VGMStudio.app Payload/
+          test -f Payload/VGMStudio.app/VGMStudio
+          zip -qry VGMStudio-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VGMStudio-unsigned
+          path: VGMStudio-unsigned.ipa
