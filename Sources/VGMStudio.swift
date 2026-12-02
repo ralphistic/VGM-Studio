@@ -19,7 +19,7 @@ private func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
     var v = value.littleEndian
     withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
 }
-private func render(_ url: URL) throws -> RenderResult {
+func render(_ url: URL) throws -> RenderResult {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -78,6 +78,12 @@ private func render(_ url: URL) throws -> RenderResult {
     @Published var output: URL?
     @Published var position = 0.0
     @Published var duration = 0.0
+    @Published var score: FMScore?
+    @Published var editorMessage: String?
+    @Published var sourceData: Data?
+    @Published var editedPreview = false
+    private var originalOutput: URL?
+
     private var audio: AVAudioPlayer?
     func load(_ url: URL) async {
         guard !busy else { return }
@@ -87,13 +93,24 @@ private func render(_ url: URL) throws -> RenderResult {
         audio?.pause()
         playing = false
         do {
-            let result = try await Task.detached(priority: .userInitiated) { try render(url) }.value
+            let (result, parsed, editorError) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?) in
+                let result = try render(url)
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do { return (result, try FMScore.parse(Data(contentsOf: url)), nil) }
+                catch { return (result, nil, error.localizedDescription) }
+            }.value
             do {
                 let next = try AVAudioPlayer(contentsOf: result.url)
                 try AVAudioSession.sharedInstance().setCategory(.playback)
                 try AVAudioSession.sharedInstance().setActive(true)
                 guard next.prepareToPlay() else { throw PlaybackError(message: "Audio preparation failed") }
                 if let output { try? FileManager.default.removeItem(at: output) }
+                if let originalOutput, originalOutput != output { try? FileManager.default.removeItem(at: originalOutput) }
+                originalOutput = result.url
+                score = parsed
+                editorMessage = editorError
+                editedPreview = false
                 audio = next
                 output = result.url
                 voices = result.voices
@@ -104,6 +121,40 @@ private func render(_ url: URL) throws -> RenderResult {
                 try? FileManager.default.removeItem(at: result.url)
                 throw error
             }
+        } catch { self.error = error.localizedDescription }
+    }
+    func audition(channel: Int, notes: [FMNote]) async {
+        guard !busy, let score else { return }
+        busy = true; error = nil; audio?.pause(); sync()
+        defer { busy = false }
+        do {
+            let data = try score.audition(channel: channel, edited: notes)
+            let result = try await Task.detached(priority: .userInitiated) {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".vgm")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try data.write(to: url)
+                return try render(url)
+            }.value
+            do {
+                let next = try AVAudioPlayer(contentsOf: result.url)
+                guard next.prepareToPlay() else { throw PlaybackError(message:"Edited audio preparation failed") }
+                if let output, output != originalOutput { try? FileManager.default.removeItem(at: output) }
+                audio = next; output = result.url; editedPreview = true
+                duration = next.duration; position = 0
+                if !next.play() { error = "Edited playback failed" }
+                sync()
+            } catch { try? FileManager.default.removeItem(at: result.url); throw error }
+        } catch { self.error = error.localizedDescription }
+    }
+    func restoreOriginal() {
+        guard !busy, let originalOutput else { return }
+        do {
+            let next = try AVAudioPlayer(contentsOf: originalOutput)
+            guard next.prepareToPlay() else { throw PlaybackError(message:"Original audio preparation failed") }
+            audio?.stop()
+            if let output, output != originalOutput { try? FileManager.default.removeItem(at: output) }
+            audio = next; output = originalOutput; editedPreview = false
+            duration = next.duration; sync()
         } catch { self.error = error.localizedDescription }
     }
     func toggle() {
@@ -138,7 +189,7 @@ struct StudioView: View {
                     if player.busy { ProgressView("Decoding preview…") }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
-                Section("Original playback · up to 60 seconds") {
+                Section(player.editedPreview ? "Edited solo preview · up to 60 seconds" : "Original playback · up to 60 seconds") {
                     HStack {
                         Button { player.toggle() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
                         Spacer()
@@ -149,6 +200,12 @@ struct StudioView: View {
                         Text(String(format: "%.1f / %.1f s", player.position, player.duration)).font(.caption).monospacedDigit()
                     }
                     if let url = player.output { ShareLink(item: url) { Label("Export preview WAV", systemImage: "square.and.arrow.up") }.disabled(player.busy) }
+                }
+                Section("Note editor") {
+                    if let score = player.score {
+                        NavigationLink("Open FM piano roll") { PianoRoll(player: player, score: score) }.disabled(player.busy)
+                    } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }
                 Section("Emulator channels") {
                     ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in Text("\(index + 1). \(name)") }
