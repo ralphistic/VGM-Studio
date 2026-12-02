@@ -34,6 +34,7 @@ func render(_ url: URL) throws -> RenderResult {
     }
     guard let emu else { throw PlaybackError(message: "Unable to open music file") }
     defer { gme_delete(emu) }
+    gme_ignore_silence(emu, 1) // Preserve source timeline for note editing.
     try check(gme_start_track(emu, 0))
     let voices = (0..<gme_voice_count(emu)).map { index in
         gme_voice_name(emu, index).map { String(cString: $0) } ?? "Channel \(index + 1)"
