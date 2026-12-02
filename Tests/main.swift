@@ -18,6 +18,7 @@ func audio(_ data:Data) throws -> [Int16] {
     let err = data.withUnsafeBytes { gme_open_data($0.baseAddress,$0.count,&emu,44100) }
     require(err == nil,"GME open failed")
     guard let emu else { fatalError("no emulator") }; defer { gme_delete(emu) }
+    gme_ignore_silence(emu, 1) // Preserve source timeline for note editing.
     require(gme_start_track(emu,0)==nil,"GME start failed")
     var pcm=[Int16](repeating:0,count:44100*4*2)
     let status=pcm.withUnsafeMutableBufferPointer { gme_play(emu,Int32($0.count),$0.baseAddress) }
