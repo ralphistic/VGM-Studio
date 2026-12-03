@@ -7,7 +7,10 @@ import os
 final class LiveAudio {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
-    private let emu: OpaquePointer
+    private var emu: OpaquePointer
+    private let sourceData: Data
+    private let seekQueue = DispatchQueue(label:"vgm.seek",qos:.userInitiated)
+    private var seekGeneration = 0
     private var node: AVAudioSourceNode?
     private var scratch = [Int16](repeating:0,count:8192)
     private var frames = 0
@@ -20,6 +23,7 @@ final class LiveAudio {
         if let error { throw PlaybackError(message:String(cString:error)) }
         guard let handle else { throw PlaybackError(message:"No emulator") }
         emu = handle
+        sourceData = data
         limit = max(1,Int(seconds*44100))
         gme_ignore_silence(handle,1)
         if let error = gme_start_track(handle,0) {
@@ -72,7 +76,33 @@ final class LiveAudio {
         lock.lock(); active=true; lock.unlock()
     }
     func pause() { lock.lock(); active=false; lock.unlock(); engine.pause() }
+    func cancelSeek() { lock.lock();seekGeneration += 1;lock.unlock() }
+    // Prepare a separate emulator while the current audio keeps rendering. Swap only at a buffer boundary.
+    func seekAsync(_ seconds:Double,completion:@escaping (Bool,String?)->Void) {
+        let target=min(limit,max(0,Int(seconds*44100)))
+        lock.lock();seekGeneration += 1;let token=seekGeneration;lock.unlock()
+        let data=sourceData
+        seekQueue.async { [weak self] in
+            guard let self else{return}
+            self.lock.lock();let current=self.seekGeneration==token;self.lock.unlock()
+            guard current else{return}
+            var candidate:OpaquePointer?
+            let openError=data.withUnsafeBytes {gme_open_data($0.baseAddress,$0.count,&candidate,44100)}
+            guard openError==nil,let next=candidate else {DispatchQueue.main.async{completion(false,"Unable to prepare seek")};return}
+            gme_ignore_silence(next,1)
+            let err=gme_start_track(next,0) ?? gme_seek_samples(next,Int32(target*2))
+            if let err {let message=String(cString:err);gme_delete(next);DispatchQueue.main.async{completion(false,message)};return}
+            self.lock.lock()
+            guard self.seekGeneration==token else {self.lock.unlock();gme_delete(next);return}
+            gme_mute_voices(next,self.mask)
+            let old=self.emu;self.emu=next;self.frames=target
+            self.lock.unlock()
+            gme_delete(old)
+            DispatchQueue.main.async{completion(true,nil)}
+        }
+    }
     func seek(_ seconds:Double) throws {
+        cancelSeek()
         let resume=playing
         pause()
         let target=min(limit,max(0,Int(seconds*44100)))
