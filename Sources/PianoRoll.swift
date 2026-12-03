@@ -8,6 +8,8 @@ struct PianoRoll: View {
     @ObservedObject var player: Player
     let score: FMScore
     @State private var selected = Set<Int>()
+    @State private var showInstruments = false
+    @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
     @State private var focus: Int? = nil
     @State private var arrangement = true
     @State private var multi = false
@@ -100,6 +102,7 @@ struct PianoRoll: View {
                     player.editedNotes.removeAll{selected.contains($0.id)};record(old);selected=[]
                 }
                 Spacer()
+                Button("FM"){showInstruments=true}.disabled(!player.editedNotes.contains{selected.contains($0.id) && (0..<6).contains($0.channel)})
                 Button("Original"){player.restoreOriginal()}
                 Menu("More") {
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
@@ -110,6 +113,15 @@ struct PianoRoll: View {
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
             Text(arrangement ? "Tap lane name for height; drag to reorder. PSG M/S is grouped." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
         }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented:$showInstruments) {
+            FMInstrumentEditor(extracted:FMInstrument.extract(score.notes),initial:player.editedNotes.first{selected.contains($0.id) && (0..<6).contains($0.channel)}.map{FMInstrument(name:"Selected patch",patch:$0.patch)},saved:$savedInstruments,apply:{ instrument in
+                let old=player.editedNotes
+                if player.playing {player.toggle()}
+                player.editedNotes=instrument.applying(to:old,ids:selected)
+                record(old)
+                showInstruments=false
+            })
+        }
     }
 }
 
@@ -402,4 +414,75 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
     func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith otherGestureRecognizer:UIGestureRecognizer)->Bool {false}
+}
+
+private struct FMInstrumentEditor: View {
+    let extracted:[FMInstrument]
+    let initial:FMInstrument?
+    @Binding var saved:Data
+    let apply:(FMInstrument)->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var instrument=FMInstrument(name:"Instrument",patch:Array(repeating:0,count:30))
+    @State private var library:[FMInstrument]=[]
+    @State private var op=0
+    private func field(_ title:String,_ index:Int,_ shift:Int,_ mask:Int)->some View {
+        Stepper(value:Binding(get:{instrument.value(index,shift,mask)},set:{instrument.set(index,shift,mask,$0)}),in:0...mask){
+            HStack{Text(title);Spacer();Text("\(instrument.value(index,shift,mask))").monospacedDigit()}
+        }
+    }
+    private func persist(){if let data=try? JSONEncoder().encode(library){saved=data}}
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section("Instrument") {
+                    TextField("Name",text:$instrument.name)
+                    Menu("Extracted from song") {
+                        ForEach(extracted){item in Button(item.name){instrument=item}}
+                    }
+                    Menu("Saved instruments") {
+                        ForEach(library){item in Button(item.name){instrument=item}}
+                    }.disabled(library.isEmpty)
+                    Button("Save to library") {
+                        var item=instrument;item.id=UUID()
+                        library.append(item);persist()
+                    }.disabled(!instrument.valid || instrument.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    if library.contains(where:{$0.id==instrument.id}) {
+                        Button("Delete saved instrument",role:.destructive){library.removeAll{$0.id==instrument.id};persist()}
+                    }
+                }
+                Section("Channel") {
+                    field("Algorithm",28,0,7)
+                    field("Feedback",28,3,7)
+                    field("Amplitude sensitivity",29,4,3)
+                    field("Frequency sensitivity",29,0,7)
+                }
+                Section("Operator") {
+                    Picker("Operator",selection:$op){ForEach(0..<4){i in Text("OP \(i+1)").tag(i)}}.pickerStyle(.segmented)
+                    let slot=[0,2,1,3][op]
+                    field("Detune (register)",slot,4,7)
+                    field("Multiplier",slot,0,15)
+                    field("Total level (attenuation)",4+slot,0,127)
+                    field("Rate scaling",8+slot,6,3)
+                    field("Attack rate",8+slot,0,31)
+                    field("AM enable",12+slot,7,1)
+                    field("Decay rate",12+slot,0,31)
+                    field("Sustain rate",16+slot,0,31)
+                    field("Sustain level",20+slot,4,15)
+                    field("Release rate",20+slot,0,15)
+                    field("SSG-EG",24+slot,0,15)
+                }
+                Section {
+                    Text("Apply replaces the patch of selected FM notes. Playback uses the existing edited arrangement engine; original data is unchanged.").font(.caption)
+                    Button("Apply to selected notes"){apply(instrument)}.disabled(!instrument.valid)
+                }
+            }
+            .navigationTitle("FM Instrument")
+            .toolbar{ToolbarItem(placement:.cancellationAction){Button("Close"){dismiss()}}}
+            .onAppear {
+                library=(try? JSONDecoder().decode([FMInstrument].self,from:saved))?.filter{$0.valid} ?? []
+                if let initial=initial,initial.valid {instrument=initial}
+                else if let first=extracted.first {instrument=first}
+            }
+        }
+    }
 }
