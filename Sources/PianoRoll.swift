@@ -14,13 +14,13 @@ struct PianoRoll: View {
     @State private var tool: RollTool = .move
     @State private var fit = 0
     @State private var follow = true
-    @State private var laneOrder = Array(0..<8)
+    @State private var laneOrder = [0,1,2,3,4,5,6,8,9,10,11]
     @State private var laneHeight = 1.0
     @State private var laneHeights: [Int:Double] = [:]
     @State private var individualHeight = false
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
-    private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus} }
+    private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus || (focus == 7 && $0.channel >= 8)} }
     private var seconds: Double { max(1,max(Double(score.duration)/44100,player.duration)) }
     private func record(_ old:[FMNote]) {
         guard old != player.editedNotes else {return}
@@ -101,7 +101,7 @@ struct PianoRoll: View {
             }.buttonStyle(.bordered).font(.caption)
             if player.busy {ProgressView("Preparing edited arrangement…").font(.caption)}
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
-            Text(arrangement ? "Drag lane names to reorder. Tap M/S to mix." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
+            Text(arrangement ? "Drag lane names to reorder. PSG M/S controls the entire chip." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
         }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -169,7 +169,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     private func fitAll(){
         guard let m=model else{return}
         sx=width/CGFloat(m.seconds);ox=0;oy=0
-        if m.arrangement {sy=height/8} else {
+        if m.arrangement {sy=height/CGFloat(m.order.count)} else {
             let pitches=m.notes.map{Int($0.pitch.rounded())+$0.shift}
             let lo=max(0,(pitches.min() ?? 48)-3),hi=min(127,(pitches.max() ?? 72)+3)
             sy=max(3,height/CGFloat(max(12,hi-lo+1)));oy=CGFloat(127-hi)*sy
@@ -200,7 +200,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         UIColor.secondarySystemBackground.setFill();ctx.fill(bounds)
         let viewport=CGRect(x:left,y:top,width:width,height:height)
         ctx.saveGState();ctx.clip(to:viewport)
-        let rows=m.arrangement ? 8:128
+        let rows=m.arrangement ? m.order.count:128
         for i in 0..<rows {
             let id=m.arrangement ? m.order[i]:i
             let y=m.arrangement ? laneY(id):top+CGFloat(i)*sy-oy
@@ -223,7 +223,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                 else {r.origin.x+=b.x-a.x;if !m.arrangement {r.origin.y+=b.y-a.y}}
             }
             if !r.intersects(viewport){continue}
-            let dim=m.muted.contains(n.channel) || (!m.soloed.isEmpty && !m.soloed.contains(n.channel))
+            let dim=m.muted.contains(min(7,n.channel)) || (!m.soloed.isEmpty && !m.soloed.contains(min(7,n.channel)))
             let color=m.selected.contains(n.id) ? UIColor.systemYellow:trackColors[n.channel%8]
             color.withAlphaComponent(dim ? 0.25:0.95).setFill();ctx.fill(r)
             if m.selected.contains(n.id){UIColor.label.setStroke();ctx.stroke(r,width:1)}
@@ -246,11 +246,11 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                 let y=laneY(i),h=laneSize(i)
                 guard y>=top-1,y<bounds.height else{continue}
                 if reorderTo==i {UIColor.systemBlue.withAlphaComponent(0.35).setFill();ctx.fill(CGRect(x:0,y:y,width:left,height:h))}
-                let name=i<6 ? "FM\(i+1)":i==6 ? "PCM":"PSG"
-                drawText(name,CGPoint(x:4,y:y+2),trackColors[i])
-                if h>=20 {
-                    drawText("M",CGPoint(x:35,y:y+h/2-5),m.muted.contains(i) ? .systemOrange:.secondaryLabel)
-                    drawText("S",CGPoint(x:52,y:y+h/2-5),m.soloed.contains(i) ? .systemYellow:.secondaryLabel)
+                let name=i<6 ? "FM\(i+1)":i==6 ? "PCM":"PSG\(i-7)"
+                drawText(name,CGPoint(x:4,y:y+2),trackColors[i%8])
+                if h>=16 {
+                    drawText("M",CGPoint(x:35,y:y+h/2-5),m.muted.contains(min(7,i)) ? .systemOrange:.secondaryLabel)
+                    drawText("S",CGPoint(x:52,y:y+h/2-5),m.soloed.contains(min(7,i)) ? .systemYellow:.secondaryLabel)
                 }
             }
         } else {
@@ -265,7 +265,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         guard let m=model else{return};let p=g.location(in:self)
         if p.y<top && p.x>=left {previewPosition=timeAt(p.x);setNeedsDisplay();m.seek(timeAt(p.x));return}
         if p.x<left && p.y>=top && m.arrangement {
-            if let i=laneAt(p.y) {if p.x>=50 {m.solo(i)}else if p.x>=32 {m.mute(i)}}
+            if let i=laneAt(p.y) {if p.x>=50 {m.solo(min(7,i))}else if p.x>=32 {m.mute(min(7,i))}}
             return
         }
         if let n=hit(p) {
@@ -326,7 +326,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             pinchScale=CGPoint(x:sx,y:sy)
         case .changed:
             sx=min(1600,max(width/CGFloat(m.seconds),pinchScale.x*g.scale))
-            sy=min(m.arrangement ? 180:48,max(m.arrangement ? height/8:2,pinchScale.y*g.scale))
+            sy=min(m.arrangement ? 180:48,max(m.arrangement ? height/CGFloat(m.order.count):2,pinchScale.y*g.scale))
             ox=RollMath.anchoredOffset(point:p.x,origin:left,oldOffset:pinchContent.x*pinchScale.x-(p.x-left),oldScale:pinchScale.x,newScale:sx,extent:contentWidth,viewport:width)
             oy=RollMath.anchoredOffset(point:p.y,origin:top,oldOffset:pinchContent.y*pinchScale.y-(p.y-top),oldScale:pinchScale.y,newScale:sy,extent:contentHeight,viewport:height);setNeedsDisplay()
         case .ended,.cancelled,.failed:pinchActive=false
