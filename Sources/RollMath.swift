@@ -54,3 +54,9 @@ extension RollMath {
         var copy=order;copy.remove(at:a);copy.insert(from,at:b);return copy
     }
 }
+
+extension RollMath {
+    static func exclusiveSolo(_ current:Set<Int>,_ channel:Int)->Set<Int> {
+        current == [channel] ? [] : [channel]
+    }
+}
