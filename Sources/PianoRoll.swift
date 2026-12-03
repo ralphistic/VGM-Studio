@@ -1,237 +1,314 @@
 import SwiftUI
+import UIKit
+
+private let trackColors: [UIColor] = [.systemPink,.systemBlue,.systemGreen,.systemPurple,.systemOrange,.systemTeal,.systemBrown,.systemGray]
+enum RollTool: String, CaseIterable { case move = "Move", box = "Box", resize = "Resize", pan = "Pan" }
 
 struct PianoRoll: View {
     @ObservedObject var player: Player
     let score: FMScore
-    @State private var channel = 0
     @State private var selected = Set<Int>()
+    @State private var focus: Int? = nil
+    @State private var arrangement = true
     @State private var multi = false
-    @State private var resizeMode = false
-    @State private var zoom = 1.0
-    @State private var pitchZoom = 1.0
+    @State private var tool: RollTool = .move
+    @State private var fit = 0
+    @State private var follow = true
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
-    @State private var dragBase: [FMNote]?
-    @State private var dragIDs = Set<Int>()
-    @State private var dragNote: Int?
-    @State private var cursor = 0.0
-    @State private var rendered = false
-    @State private var errorMessage: String?
-    private var notes: [FMNote] { player.editedNotes }
-    private var channelNotes: [FMNote] { notes.filter { $0.channel == channel } }
-    private var seconds: Double { max(1,Double(score.duration)/44100) }
-    private var scale: CGFloat { CGFloat(80*zoom) }
-    private var rowHeight: CGFloat { CGFloat(18*pitchZoom) }
-    private var rollWidth: CGFloat { CGFloat(seconds)*scale }
-    private var rollHeight: CGFloat { 128*rowHeight }
-    private func record(_ old: [FMNote]) {
-        undoStack.append(old)
-        if undoStack.count > 40 { undoStack.removeFirst() }
-        redoStack.removeAll()
-        rendered = false
+    private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus} }
+    private var seconds: Double { max(1,max(Double(score.duration)/44100,player.duration)) }
+    private func record(_ old:[FMNote]) {
+        guard old != player.editedNotes else {return}
+        undoStack.append(old);if undoStack.count>40 {undoStack.removeFirst()};redoStack=[]
     }
-    private func stopForEdit() {
-        if player.playing { cursor = player.position; player.toggle() }
-        rendered = false
+    private func change(dt:Int=0,dp:Int=0,resize:Int=0) {
+        let old=player.editedNotes
+        if player.playing {player.toggle()}
+        player.editedNotes=RollMath.transform(old,ids:selected,dt:dt,dp:dp,resize:resize)
+        record(old)
     }
-    private func apply(_ base: [FMNote], ids: Set<Int>, dt: Int, dp: Int, length: Int = 0) {
-        let chosen = base.filter { ids.contains($0.id) }
-        guard !chosen.isEmpty else { return }
-        let minTime = chosen.map{$0.start+$0.offset}.min() ?? 0
-        let maxTime = chosen.map{$0.end+$0.offset+$0.resize}.max() ?? 0
-        let minPitch = chosen.map{Int($0.pitch.rounded())+$0.shift}.min() ?? 0
-        let maxPitch = chosen.map{Int($0.pitch.rounded())+$0.shift}.max() ?? 127
-        let time = min(max(dt,-minTime),max(0,44100*60-maxTime))
-        let pitch = min(max(dp,-minPitch),127-maxPitch)
-        player.editedNotes = base.map { n in
-            guard ids.contains(n.id) else { return n }
-            var x = n
-            x.offset += time; x.shift += pitch
-            let start = x.start+x.offset
-            x.resize = min(44100*60-x.end-x.offset,max(start+1-x.end-x.offset,x.resize+length))
-            return x
-        }
-    }
-    private func edit(dt: Int = 0, dp: Int = 0, length: Int = 0) {
-        guard !selected.isEmpty else { return }
-        let old = notes; stopForEdit(); record(old)
-        apply(old,ids:selected,dt:dt,dp:dp,length:length)
-    }
-    private func choose(_ id: Int) {
-        if multi {
-            if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
-        } else { selected = [id] }
-    }
-    private func scrub(_ x: CGFloat) {
-        cursor = min(seconds,max(0,Double(x/scale)))
-        if rendered { player.seek(cursor) }
-    }
-    private func undo() {
-        guard let old = undoStack.popLast() else { return }
-        stopForEdit(); redoStack.append(notes); player.editedNotes = old
-        selected = selected.intersection(Set(old.map{$0.id}))
-    }
-    private func redo() {
-        guard let next = redoStack.popLast() else { return }
-        stopForEdit(); undoStack.append(notes); player.editedNotes = next
-        selected = selected.intersection(Set(next.map{$0.id}))
-    }
-    private var ruler: some View {
-        Canvas { ctx,size in
-            let step = zoom < 0.8 ? 5 : zoom < 2 ? 1 : 0.5
-            for t in stride(from:0.0,through:seconds,by:step) {
-                let x = CGFloat(t)*scale
-                ctx.draw(Text(String(format:step < 1 ? "%.1f" : "%.0f",t)).font(.system(size:10)),at:CGPoint(x:x+13,y:12))
-            }
-        }.frame(width:rollWidth,height:28)
-        .background(.regularMaterial)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { scrub($0.location.x) })
-    }
-    private var grid: some View {
-        Canvas { ctx,size in
-            for p in 0..<128 {
-                let y = CGFloat(127-p)*rowHeight
-                let dark = [1,3,6,8,10].contains(p%12)
-                ctx.fill(Path(CGRect(x:0,y:y,width:size.width,height:rowHeight-0.5)),with:.color(.secondary.opacity(dark ? 0.14 : 0.04)))
-                if p%12==0 {
-                    ctx.draw(Text("C\(p/12-1)").font(.system(size:10)),at:CGPoint(x:14,y:y+rowHeight/2))
-                }
-            }
-            for t in stride(from:0.0,through:seconds,by:1.0) {
-                let x = CGFloat(t)*scale
-                var line=Path();line.move(to:CGPoint(x:x,y:0));line.addLine(to:CGPoint(x:x,y:size.height))
-                ctx.stroke(line,with:.color(.secondary.opacity(0.35)),lineWidth:1)
-            }
-        }.frame(width:rollWidth,height:rollHeight)
-        .contentShape(Rectangle()).onTapGesture { if !multi { selected.removeAll() } }
-    }
-    private func noteView(_ n: FMNote) -> some View {
-        let x = CGFloat(n.start+n.offset)/44100*scale
-        let y = CGFloat(127-Int(n.pitch.rounded())-n.shift)*rowHeight
-        let w = max(6,CGFloat(n.end-n.start+n.resize)/44100*scale)
-        return RoundedRectangle(cornerRadius:3)
-            .fill(selected.contains(n.id) ? Color.orange : Color.accentColor)
-            .overlay(alignment:.trailing) {
-                if resizeMode { Rectangle().fill(.white.opacity(0.65)).frame(width:3).padding(.vertical,2) }
-            }
-            .frame(width:w,height:max(6,rowHeight-2))
-            .contentShape(Rectangle())
-            .onTapGesture { choose(n.id) }
-            .highPriorityGesture(DragGesture(minimumDistance:4,coordinateSpace:.named("roll")).onChanged { v in
-                if dragBase == nil {
-                    stopForEdit()
-                    if !selected.contains(n.id) { selected = [n.id] }
-                    dragBase = notes; dragIDs = selected; dragNote = n.id
-                }
-                guard let base = dragBase, dragNote == n.id else { return }
-                let dt = Int((Double(v.translation.width/scale)*44100/441).rounded())*441
-                let dp = Int((-v.translation.height/rowHeight).rounded())
-                apply(base,ids:dragIDs,dt:resizeMode ? 0 : dt,dp:resizeMode ? 0 : dp,length:resizeMode ? dt : 0)
-            }.onEnded { _ in
-                if let base = dragBase, dragNote == n.id { record(base) }
-                dragBase=nil; dragNote=nil; dragIDs=[]
-            })
-            .offset(x:x,y:y)
-    }
-    private var roll: some View {
-        ScrollViewReader { proxy in
-            ScrollView([.horizontal,.vertical]) {
-                VStack(spacing:0) {
-                    ruler
-                    ZStack(alignment:.topLeading) {
-                        grid
-                        ForEach(channelNotes) { n in noteView(n) }
-                        Rectangle().fill(Color.red).frame(width:2,height:rollHeight)
-                            .offset(x:CGFloat(cursor)*scale).allowsHitTesting(false)
-                        ForEach(0..<128) { p in
-                            Color.clear.frame(width:1,height:1).offset(y:CGFloat(127-p)*rowHeight).id("pitch\(p)").allowsHitTesting(false)
-                        }
-                    }.frame(width:rollWidth,height:rollHeight,alignment:.topLeading)
-                    .coordinateSpace(name:"roll")
-                }
-            }.frame(height:340)
-            .background(.thinMaterial,in:RoundedRectangle(cornerRadius:8))
-            .onAppear {
-                let p = channelNotes.first.map{Int($0.pitch.rounded())+$0.shift} ?? 60
-                proxy.scrollTo("pitch\(p)",anchor:.center)
-            }
-            .onChange(of:channel) { _,_ in
-                let p = channelNotes.first.map{Int($0.pitch.rounded())+$0.shift} ?? 60
-                proxy.scrollTo("pitch\(p)",anchor:.center)
-            }
-            .simultaneousGesture(MagnifyGesture().onChanged { value in
-                // Relative magnification from a stable baseline is handled below.
-                if pinchStart == nil { pinchStart = zoom }
-                zoom = min(8,max(0.25,(pinchStart ?? 1)*Double(value.magnification)))
-            }.onEnded { _ in pinchStart=nil })
-        }
-    }
-    @State private var pinchStart: Double?
     var body: some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:12) {
-                Picker("FM channel",selection:$channel) {
-                    ForEach(0..<6) { c in Text("FM \(c+1)").tag(c) }
-                }.pickerStyle(.segmented).onChange(of:channel) { _,_ in stopForEdit(); selected.removeAll() }
-                HStack {
-                    Button { undo() } label: { Image(systemName:"arrow.uturn.backward") }.disabled(undoStack.isEmpty)
-                    Button { redo() } label: { Image(systemName:"arrow.uturn.forward") }.disabled(redoStack.isEmpty)
-                    Spacer()
-                    Toggle("Multi",isOn:$multi).toggleStyle(.button)
-                    Button("All") { selected=Set(channelNotes.map{$0.id}) }
-                    Button("None") { selected.removeAll() }
-                }.buttonStyle(.bordered)
-                HStack {
-                    Text("Time zoom").font(.caption)
-                    Slider(value:$zoom,in:0.25...8)
-                    Text("Pitch").font(.caption)
-                    Slider(value:$pitchZoom,in:0.65...2)
-                }
-                roll
-                HStack {
-                    Text(String(format:"%.2f s",cursor)).monospacedDigit()
-                    Slider(value:Binding(get:{cursor},set:{cursor=$0;if rendered {player.seek($0)}}),in:0...seconds)
-                }
-                HStack {
-                    Toggle("Resize",isOn:$resizeMode).toggleStyle(.button)
-                    Spacer()
-                    Text("\(selected.count) selected").font(.caption)
-                    Button("Delete",role:.destructive) {
-                        stopForEdit(); record(notes); player.editedNotes.removeAll{selected.contains($0.id)}; selected.removeAll()
-                    }.disabled(selected.isEmpty)
-                }
-                HStack {
-                    Button("− semitone") { edit(dp:-1) }
-                    Button("+ semitone") { edit(dp:1) }
-                    Button("← 50 ms") { edit(dt:-2205) }
-                    Button("50 ms →") { edit(dt:2205) }
-                }.buttonStyle(.bordered).font(.caption).disabled(selected.isEmpty)
-                Button {
-                    if rendered { player.toggle() }
-                    else {
-                        errorMessage=nil
-                        Task {
-                            await player.audition(channel:channel,notes:notes,from:cursor)
-                            rendered = player.error == nil && player.editedPreview
-                            errorMessage = player.error
+        VStack(spacing:8) {
+            HStack {
+                Button { if player.playing {player.toggle()} else {Task{await player.playArrangement()}} } label:{
+                    Image(systemName:player.playing ? "pause.fill":"play.fill").frame(width:28,height:30)
+                }.disabled(player.busy)
+                Button {player.stop()} label:{Image(systemName:"stop.fill").frame(width:24,height:30)}
+                Text(String(format:"%.2f / %.2f",player.position,seconds)).monospacedDigit().font(.caption)
+                Spacer()
+                Button("Fit"){fit+=1}
+                Toggle("Follow",isOn:$follow).toggleStyle(.button)
+            }.buttonStyle(.bordered)
+            Picker("View",selection:$arrangement){Text("Arrangement").tag(true);Text("Piano roll").tag(false)}.pickerStyle(.segmented)
+            ScrollView(.horizontal,showsIndicators:false) {
+                HStack(spacing:6) {
+                    Button("All tracks"){focus=nil;selected=[]}.buttonStyle(.borderedProminent).tint(focus == nil ? .blue:.gray)
+                    ForEach(Array(player.voices.enumerated()),id:\.offset){i,name in
+                        VStack(spacing:3){
+                            Button {focus=focus == i ? nil:i;selected=[]} label:{
+                                Text(name).font(.caption.bold()).foregroundStyle(focus == i ? .white:Color(trackColors[i%8]))
+                            }.buttonStyle(.borderedProminent).tint(focus == i ? Color(trackColors[i%8]):Color.gray.opacity(0.3))
+                            HStack(spacing:3) {
+                                Button("M"){player.mute(i)}.tint(player.muted.contains(i) ? .orange:.gray)
+                                Button("S"){player.solo(i)}.tint(player.soloed.contains(i) ? .yellow:.gray)
+                            }.buttonStyle(.bordered).font(.caption).disabled(!player.hasLive)
                         }
                     }
-                } label: {
-                    Label(player.playing && rendered ? "Pause" : "Play edited FM channel",systemImage:player.playing && rendered ? "pause.fill":"play.fill").frame(maxWidth:.infinity)
-                }.buttonStyle(.borderedProminent).disabled(player.busy || channelNotes.isEmpty)
-                HStack {
-                    Button("Stop") { player.stop(); cursor=0 }
-                    Button("Original") { player.restoreOriginal(); rendered=false;cursor=0 }
-                    Button("Reset edits") { stopForEdit();record(notes);player.editedNotes=score.notes;selected.removeAll() }
-                }.buttonStyle(.bordered).disabled(player.busy)
-                if player.busy { ProgressView("Rendering…") }
-                if let e = errorMessage ?? player.error { Text(e).foregroundStyle(.red).textSelection(.enabled) }
-                if rendered, let url=player.output { ShareLink(item:url) { Label("Export edited solo WAV",systemImage:"square.and.arrow.up") } }
-                Text("Drag notes to move; enable Resize to change length. Drag ruler to seek. Pinch to zoom time. FM solo preview; overlapping notes use latest onset. Edits retained while this source is loaded.").font(.caption).foregroundStyle(.secondary)
-            }.padding()
-        }.navigationTitle("Piano roll")
-        .onAppear { channel=notes.first?.channel ?? 0 }
-        .onChange(of:player.position) { _,value in if rendered && player.playing { cursor=value } }
+                    Button("Reset mix"){player.clearMix()}.font(.caption)
+                }
+            }
+            Picker("Tool",selection:$tool){ForEach(RollTool.allCases,id:\.self){Text($0.rawValue).tag($0)}}.pickerStyle(.segmented)
+            HStack {
+                Button{if let old=undoStack.popLast(){if player.playing{player.toggle()};redoStack.append(player.editedNotes);player.editedNotes=old;selected=[]}} label:{Image(systemName:"arrow.uturn.backward")}.disabled(undoStack.isEmpty)
+                Button{if let next=redoStack.popLast(){if player.playing{player.toggle()};undoStack.append(player.editedNotes);player.editedNotes=next;selected=[]}} label:{Image(systemName:"arrow.uturn.forward")}.disabled(redoStack.isEmpty)
+                Toggle("Multi",isOn:$multi).toggleStyle(.button)
+                Button("All"){selected=Set(visible.map{$0.id})}
+                Button("None"){selected=[]}
+                Spacer()
+                Text("\(selected.count)").font(.caption.monospacedDigit())
+            }.buttonStyle(.bordered).font(.caption)
+            RollSurface(notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
+                .clipped()
+            HStack {
+                Button("−1"){change(dp:-1)}
+                Button("+1"){change(dp:1)}
+                Button("←"){change(dt:-441)}
+                Button("→"){change(dt:441)}
+                Button("Delete",role:.destructive){
+                    let old=player.editedNotes;if player.playing{player.toggle()}
+                    player.editedNotes.removeAll{selected.contains($0.id)};record(old);selected=[]
+                }
+                Spacer()
+                Button("Original"){player.restoreOriginal()}
+                Menu("More") {
+                    Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
+                    if let url=player.output {ShareLink(item:url){Text("Export original WAV")}}
+                }
+            }.buttonStyle(.bordered).font(.caption)
+            if player.busy {ProgressView("Preparing edited arrangement…").font(.caption)}
+            if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
+            Text(arrangement ? "FM notes · PCM/PSG playback only. Tap a lane's M/S to mix." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
+        }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
     }
+}
+
+struct RollSurface: UIViewRepresentable {
+    var notes:[FMNote];var selected:Set<Int>;var arrangement:Bool;var seconds:Double;var position:Double;var playing:Bool;var follow:Bool;var fit:Int;var tool:RollTool;var multi:Bool
+    var muted:Set<Int>;var soloed:Set<Int>
+    var select:(Set<Int>)->Void;var seek:(Double)->Void;var edit:(Int,Int,Int)->Void;var mute:(Int)->Void;var solo:(Int)->Void
+    func makeUIView(context:Context)->RollCanvas {RollCanvas()}
+    func updateUIView(_ view:RollCanvas,context:Context){view.update(self)}
+}
+
+// One view owns drawing and hit testing; no overlapping SwiftUI gestures or offset hit regions.
+final class RollCanvas: UIView, UIGestureRecognizerDelegate {
+    private var model: RollSurface?
+    private var sx:CGFloat=10, sy:CGFloat=10, ox:CGFloat=0, oy:CGFloat=0
+    private let left:CGFloat=68, top:CGFloat=26
+    private var lastFit = -1
+    private var lastMode:Bool?
+    private var dragOrigin:CGPoint?, dragEnd:CGPoint?, dragIDs=Set<Int>()
+    private var panMode:RollTool = .pan
+    private var scrubbing=false
+    private var pinchActive=false
+    private var pinchContent=CGPoint.zero, pinchScale=CGPoint.zero
+    private var lastSize=CGSize.zero
+    override init(frame:CGRect) {
+        super.init(frame:frame)
+        isOpaque=true;isMultipleTouchEnabled=true
+        let tap=UITapGestureRecognizer(target:self,action:#selector(tapped(_:)))
+        let pan=UIPanGestureRecognizer(target:self,action:#selector(panned(_:)))
+        pan.maximumNumberOfTouches=1
+        let pinch=UIPinchGestureRecognizer(target:self,action:#selector(pinched(_:)))
+        tap.require(toFail:pan)
+        for g in [tap,pan,pinch] {g.delegate=self;addGestureRecognizer(g)}
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) unsupported")}
+    func update(_ m:RollSurface) {
+        let reset=lastFit != m.fit || lastMode != m.arrangement
+        model=m;lastFit=m.fit;lastMode=m.arrangement
+        if reset {fitAll()}
+        if m.follow && m.playing && dragOrigin==nil && !pinchActive {
+            let x=left+CGFloat(m.position)*sx-ox
+            if x>bounds.width-30 || x<left {ox=CGFloat(m.position)*sx-(bounds.width-left)*0.25;clamp()}
+        }
+        setNeedsDisplay()
+    }
+    override func layoutSubviews(){
+        super.layoutSubviews()
+        if bounds.size != lastSize {let first=lastSize == .zero;lastSize=bounds.size;if first{fitAll()}else{clamp()};setNeedsDisplay()}
+    }
+    private var width:CGFloat{max(1,bounds.width-left)}
+    private var height:CGFloat{max(1,bounds.height-top)}
+    private var contentHeight:CGFloat{(model?.arrangement ?? true) ? 8*sy:128*sy}
+    private var contentWidth:CGFloat{CGFloat(model?.seconds ?? 60)*sx}
+    private func fitAll(){
+        guard let m=model else{return}
+        sx=width/CGFloat(m.seconds);ox=0;oy=0
+        if m.arrangement {sy=height/8} else {
+            let pitches=m.notes.map{Int($0.pitch.rounded())+$0.shift}
+            let lo=max(0,(pitches.min() ?? 48)-3),hi=min(127,(pitches.max() ?? 72)+3)
+            sy=max(3,height/CGFloat(max(12,hi-lo+1)));oy=CGFloat(127-hi)*sy
+        }
+        clamp()
+    }
+    private func clamp(){ox=min(max(0,ox),max(0,contentWidth-width));oy=min(max(0,oy),max(0,contentHeight-height))}
+    private func rect(_ n:FMNote)->CGRect {
+        let x=left+CGFloat(n.start+n.offset)/44100*sx-ox
+        let w=max(2,CGFloat(n.end-n.start+n.resize)/44100*sx)
+        let pitch=CGFloat(Int(n.pitch.rounded())+n.shift)
+        if model?.arrangement == true {
+            let h=max(2,sy/22)
+            return CGRect(x:x,y:top+CGFloat(n.channel)*sy+sy*0.85-pitch/127*sy*0.7-oy,width:w,height:h)
+        }
+        return CGRect(x:x,y:top+(127-pitch)*sy-oy,width:w,height:max(2,sy-1))
+    }
+    private func hit(_ p:CGPoint)->FMNote? {
+        guard let m=model,p.x>=left,p.y>=top else{return nil}
+        let ns=m.notes.reversed()
+        if let exact=ns.first(where:{rect($0).contains(p)}) {return exact}
+        return ns.filter{rect($0).insetBy(dx:-5,dy:-3).contains(p)}.min{a,b in
+            let ar=rect(a),br=rect(b)
+            return hypot(ar.midX-p.x,ar.midY-p.y)<hypot(br.midX-p.x,br.midY-p.y)
+        }
+    }
+    private func drawText(_ text:String,_ p:CGPoint,_ color:UIColor = .secondaryLabel,_ size:CGFloat=10) {
+        (text as NSString).draw(at:p,withAttributes:[.font:UIFont.monospacedSystemFont(ofSize:size,weight:.regular),.foregroundColor:color])
+    }
+    override func draw(_ rect:CGRect) {
+        guard let m=model,let ctx=UIGraphicsGetCurrentContext() else{return}
+        UIColor.secondarySystemBackground.setFill();ctx.fill(bounds)
+        let viewport=CGRect(x:left,y:top,width:width,height:height)
+        ctx.saveGState();ctx.clip(to:viewport)
+        let rows=m.arrangement ? 8:128
+        for i in 0..<rows {
+            let y=top+CGFloat(i)*sy-oy
+            guard y+sy>=top,y<bounds.height else{continue}
+            UIColor.label.withAlphaComponent(i%2==0 ? 0.055:0.015).setFill()
+            ctx.fill(CGRect(x:left,y:y,width:width,height:sy))
+        }
+        let step:Double=sx<4 ? 15:sx<12 ? 5:sx<40 ? 2:sx<150 ? 1:0.25
+        ctx.setStrokeColor(UIColor.separator.cgColor);ctx.setLineWidth(0.5)
+        for t in stride(from:0.0,through:m.seconds,by:step) {
+            let x=left+CGFloat(t)*sx-ox
+            if x>=left && x<bounds.width {ctx.move(to:CGPoint(x:x,y:top));ctx.addLine(to:CGPoint(x:x,y:bounds.height))}
+        }
+        ctx.strokePath()
+        for n in m.notes {
+            var r=self.rect(n)
+            if let a=dragOrigin,let b=dragEnd,dragIDs.contains(n.id),panMode == .move || panMode == .resize {
+                if panMode == .resize {r.size.width=max(2,r.width+b.x-a.x)}
+                else {r.origin.x+=b.x-a.x;if !m.arrangement {r.origin.y+=b.y-a.y}}
+            }
+            if !r.intersects(viewport){continue}
+            let dim=m.muted.contains(n.channel) || (!m.soloed.isEmpty && !m.soloed.contains(n.channel))
+            let color=m.selected.contains(n.id) ? UIColor.systemYellow:trackColors[n.channel%8]
+            color.withAlphaComponent(dim ? 0.25:0.95).setFill();ctx.fill(r)
+            if m.selected.contains(n.id){UIColor.label.setStroke();ctx.stroke(r,width:1)}
+        }
+        if panMode == .box,let a=dragOrigin,let b=dragEnd {
+            let box=CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x),height:abs(a.y-b.y))
+            UIColor.systemBlue.withAlphaComponent(0.2).setFill();ctx.fill(box)
+            UIColor.systemBlue.setStroke();ctx.stroke(box,width:1)
+        }
+        let px=left+CGFloat(m.position)*sx-ox
+        UIColor.systemRed.setStroke();ctx.setLineWidth(1.5);ctx.move(to:CGPoint(x:px,y:top));ctx.addLine(to:CGPoint(x:px,y:bounds.height));ctx.strokePath()
+        ctx.restoreGState()
+        UIColor.systemBackground.setFill();ctx.fill(CGRect(x:0,y:0,width:left,height:bounds.height));ctx.fill(CGRect(x:0,y:0,width:bounds.width,height:top))
+        for t in stride(from:0.0,through:m.seconds,by:step) {
+            let x=left+CGFloat(t)*sx-ox
+            if x>=left && x<bounds.width {drawText(String(format:step<1 ? "%.2f":"%.0f",t),CGPoint(x:x+2,y:5))}
+        }
+        if m.arrangement {
+            for i in 0..<8 {
+                let y=top+CGFloat(i)*sy-oy
+                guard y>=top-1,y+sy<=bounds.height+1 else{continue}
+                let name=i<6 ? "FM\(i+1)":i==6 ? "PCM":"PSG"
+                drawText(name,CGPoint(x:4,y:y+2),trackColors[i])
+                if sy>=26 {
+                    drawText("M",CGPoint(x:35,y:y+sy/2-5),m.muted.contains(i) ? .systemOrange:.secondaryLabel)
+                    drawText("S",CGPoint(x:52,y:y+sy/2-5),m.soloed.contains(i) ? .systemYellow:.secondaryLabel)
+                }
+            }
+        } else {
+            for i in 0..<128 {
+                let y=top+CGFloat(i)*sy-oy
+                if y>=top && y<bounds.height && (127-i)%12==0 {drawText("C\((127-i)/12-1)",CGPoint(x:8,y:y))}
+            }
+        }
+        if px>=left && px<bounds.width {UIColor.systemRed.setFill();ctx.fill(CGRect(x:px-3,y:top-7,width:6,height:7))}
+    }
+    @objc private func tapped(_ g:UITapGestureRecognizer){
+        guard let m=model else{return};let p=g.location(in:self)
+        if p.y<top && p.x>=left {m.seek(Double((p.x-left+ox)/sx));return}
+        if p.x<left && p.y>=top && m.arrangement {
+            let i=Int((p.y-top+oy)/sy)
+            if (0..<8).contains(i) {if p.x>=50 {m.solo(i)}else if p.x>=32 {m.mute(i)}}
+            return
+        }
+        if let n=hit(p) {
+            var s=m.multi ? m.selected:Set<Int>()
+            if m.multi && s.contains(n.id){s.remove(n.id)}else{s.insert(n.id)}
+            m.select(s)
+        } else if !m.multi {m.select([])}
+    }
+    @objc private func panned(_ g:UIPanGestureRecognizer) {
+        guard let m=model,!pinchActive else{return}
+        let p=g.location(in:self)
+        switch g.state {
+        case .began:
+            let start=CGPoint(x:p.x-g.translation(in:self).x,y:p.y-g.translation(in:self).y)
+            dragOrigin=start;dragEnd=p;dragIDs=[]
+            scrubbing=start.y<top && start.x>=left
+            if scrubbing {m.seek(Double((start.x-left+ox)/sx));return}
+            if m.tool == .box {panMode = .box}
+            else if m.tool != .pan,let n=hit(start) {
+                panMode=m.tool
+                dragIDs=m.selected.contains(n.id) ? m.selected:[n.id];m.select(dragIDs)
+            }else{panMode = .pan}
+            g.setTranslation(.zero,in:self)
+        case .changed:
+            if scrubbing {m.seek(Double((p.x-left+ox)/sx));return}
+            if panMode == .pan {
+                let d=g.translation(in:self);ox-=d.x;oy-=d.y;clamp();g.setTranslation(.zero,in:self)
+            } else {dragEnd=p}
+            setNeedsDisplay()
+        case .ended:
+            if !scrubbing,let a=dragOrigin {
+                let dx=p.x-a.x,dy=p.y-a.y
+                if panMode == .box {
+                    let r=CGRect(x:min(a.x,p.x),y:min(a.y,p.y),width:abs(dx),height:abs(dy))
+                    let ids=Set(m.notes.filter{rect($0).intersects(r)}.map{$0.id})
+                    m.select(m.multi ? m.selected.union(ids):ids)
+                } else if panMode == .move || panMode == .resize {
+                    let dt=Int((Double(dx/sx)*44100).rounded())
+                    let dp=m.arrangement ? 0:Int((-dy/sy).rounded())
+                    if panMode == .resize {m.edit(0,0,dt)}else{m.edit(dt,dp,0)}
+                }
+            }
+            scrubbing=false;dragOrigin=nil;dragEnd=nil;dragIDs=[];setNeedsDisplay()
+        case .cancelled,.failed:scrubbing=false;dragOrigin=nil;dragEnd=nil;dragIDs=[];setNeedsDisplay()
+        default:break
+        }
+    }
+    @objc private func pinched(_ g:UIPinchGestureRecognizer){
+        guard let m=model else{return}
+        let p=g.location(in:self)
+        switch g.state {
+        case .began:
+            pinchActive=true;dragOrigin=nil;dragEnd=nil;dragIDs=[]
+            pinchContent=CGPoint(x:(p.x-left+ox)/sx,y:(p.y-top+oy)/sy)
+            pinchScale=CGPoint(x:sx,y:sy)
+        case .changed:
+            sx=min(1600,max(width/CGFloat(m.seconds),pinchScale.x*g.scale))
+            sy=min(m.arrangement ? 180:48,max(m.arrangement ? height/8:2,pinchScale.y*g.scale))
+            ox=pinchContent.x*sx-(p.x-left);oy=pinchContent.y*sy-(p.y-top);clamp();setNeedsDisplay()
+        case .ended,.cancelled,.failed:pinchActive=false
+        default:break
+        }
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith otherGestureRecognizer:UIGestureRecognizer)->Bool {false}
 }
