@@ -1,7 +1,7 @@
 import Foundation
 
 // Strict first editing subset: Genesis VGM, one YM2612 channel at a time.
-struct FMNote: Identifiable, Codable {
+struct FMNote: Identifiable, Codable, Equatable {
     let id: Int
     let channel: Int
     let start: Int
@@ -127,5 +127,90 @@ struct FMScore {
         wait(min(44100*60,max(lastEnd+4410,duration))); bytes.append(0x66)
         put(24,t); put(4,bytes.count-4)
         return Data(bytes)
+    }
+}
+
+
+extension FMScore {
+    // Preserve original commands for every unedited channel, including PSG and DAC.
+    // Replace only FM channel-local commands for channels whose notes changed.
+    func arrangement(source: Data, edited: [FMNote]) throws -> Data {
+        let changed = Set((0..<6).filter { c in
+            notes.filter{$0.channel == c} != edited.filter{$0.channel == c}
+        })
+        if changed.isEmpty { return source }
+        let b = [UInt8](source)
+        func u32(_ a:[UInt8],_ p:Int)->Int { (0..<4).reduce(0){$0 | Int(a[p+$1])<<($1*8)} }
+        guard b.count>=64 else { throw PlaybackError(message:"Invalid source") }
+        let end=u32(b,4)+4
+        var p = u32(b,8)>=0x150 && u32(b,52) != 0 ? 52+u32(b,52) : 64
+        guard p>=64,p<end,end<=b.count else { throw PlaybackError(message:"Invalid VGM bounds") }
+        var out=Array(b.prefix(p))
+        var replacements=[(Int,[UInt8])]()
+        for c in changed.sorted() {
+            let a=[UInt8](try audition(channel:c,edited:edited))
+            var i=64,t=0
+            let bank=c/3, ch=c%3, key=(bank*4)+ch
+            while i<a.count {
+                let op=a[i];i+=1
+                if op==0x66 {break}
+                if op==0x61 { t+=Int(a[i]) | Int(a[i+1])<<8;i+=2;continue }
+                guard op==0x52,i+1<a.count else {throw PlaybackError(message:"Internal FM event error")}
+                let reg=a[i], value=a[i+1];i+=2
+                if reg==0x28 { replacements.append((t,[0x52,reg,value|UInt8(key)])) }
+                else { replacements.append((t,[UInt8(0x52+bank),reg+UInt8(ch),value])) }
+            }
+        }
+        // Swift sort is stable; preserve each chip register write's original order.
+        replacements.sort{$0.0<$1.0}
+        var time=0, written=0, k=0, latch:UInt8=0
+        func wait(_ tick:Int) {
+            while written<tick {let n=min(65535,tick-written);out += [0x61,UInt8(n&255),UInt8(n>>8)];written+=n}
+        }
+        func flush(_ tick:Int) {
+            while k<replacements.count && replacements[k].0<=tick {
+                wait(replacements[k].0);out += replacements[k].1;k+=1
+            }
+            wait(tick)
+        }
+        func take(_ n:Int)throws->[UInt8] {
+            guard n>=0,n<=end-p else {throw PlaybackError(message:"Truncated VGM arrangement")}
+            defer{p+=n};return Array(b[p..<p+n])
+        }
+        let limit=44100*60
+        while p<end && time<limit {
+            let op=try take(1)[0]
+            if op==0x66 {break}
+            switch op {
+            case 0x61:let x=try take(2);time+=Int(x[0]) | Int(x[1])<<8
+            case 0x62:time+=735
+            case 0x63:time+=882
+            case 0x70...0x7f:time+=Int(op&15)+1
+            case 0x80...0x8f:flush(time);out.append(0x80);time+=Int(op&15)
+            case 0x50,0x4f:let x=try take(1);flush(time);out += [op]+x
+            case 0xe0:let x=try take(4);flush(time);out += [op]+x
+            case 0x67:
+                let h=try take(6);guard h[0]==0x66 else {throw PlaybackError(message:"Invalid block")}
+                let x=try take(u32(h,2));flush(time);out += [op]+h+x
+            case 0x52,0x53:
+                let x=try take(2), r=Int(x[0]), port=Int(op-0x52), c=port*3+(r&3)
+                flush(time)
+                if (0xa4...0xa6).contains(r) { latch=x[1] }
+                if port==0 && r==0x28 {
+                    let raw=Int(x[1]&7)
+                    if raw==3 || raw==7 || !changed.contains((raw/4)*3+raw%4) {out += [op]+x}
+                } else if (0xa0...0xa2).contains(r) {
+                    if !changed.contains(c) {out += [op,UInt8(r+4),latch,op]+x}
+                } else if ((0x30...0x9e).contains(r) || (0xb0...0xb6).contains(r)) && r&3<3 {
+                    if !changed.contains(c) {out += [op]+x}
+                } else {out += [op]+x}
+            default:throw PlaybackError(message:String(format:"Unsupported arrangement command %02X",op))
+            }
+        }
+        let finish=min(limit,max(time,replacements.last?.0 ?? 0))
+        flush(finish);out.append(0x66)
+        func put(_ p:Int,_ v:Int){for i in 0..<4 {out[p+i]=UInt8(truncatingIfNeeded:v>>(8*i))}}
+        put(4,out.count-4);put(20,0);put(24,finish);put(28,0);put(32,0)
+        return Data(out)
     }
 }
