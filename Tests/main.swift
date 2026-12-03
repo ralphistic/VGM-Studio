@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 struct PlaybackError: LocalizedError { let message: String; var errorDescription: String? { message } }
 func require(_ condition: Bool, _ message: String) { if !condition { fatalError(message) } }
 func fixture() -> Data {
