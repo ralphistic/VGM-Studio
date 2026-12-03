@@ -17,7 +17,7 @@ struct PianoRoll: View {
     @State private var laneOrder = [0,1,2,3,4,5,6,8,9,10,11]
     @State private var laneHeight = 1.0
     @State private var laneHeights: [Int:Double] = [:]
-    @State private var individualHeight = false
+    @State private var heightTrack: Int? = nil
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
     private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus || (focus == 7 && $0.channel >= 8)} }
@@ -74,12 +74,19 @@ struct PianoRoll: View {
             }.buttonStyle(.bordered).font(.caption)
             if arrangement {
                 HStack {
-                    Toggle("Selected lane",isOn:$individualHeight).toggleStyle(.button).font(.caption).disabled(focus == nil)
-                    Slider(value:Binding(get:{ individualHeight && focus != nil ? laneHeights[focus!] ?? 1 : laneHeight },set:{ value in if individualHeight,let focus {laneHeights[focus]=value} else {laneHeight=value}}),in:0.5...3)
+                    Menu {
+                        Button("All lanes"){heightTrack=nil}
+                        ForEach(laneOrder,id:\.self){i in
+                            Button(i<6 ? "FM \(i+1)" : i==6 ? "PCM" : "PSG \(i-7)"){heightTrack=i}
+                        }
+                    } label: {
+                        Label(heightTrack.map{$0<6 ? "FM \($0+1)" : $0==6 ? "PCM" : "PSG \($0-7)"} ?? "All lanes",systemImage:"arrow.up.and.down").font(.caption.bold())
+                    }.buttonStyle(.bordered)
+                    Slider(value:Binding(get:{heightTrack.map{laneHeights[$0] ?? 1} ?? laneHeight},set:{value in if let i=heightTrack {laneHeights[i]=value}else{laneHeight=value}}),in:0.5...3)
                     Button("Reset"){laneHeight=1;laneHeights=[:]}.font(.caption)
                 }
             }
-            RollSurface(order:laneOrder,laneHeight:laneHeight,laneHeights:laneHeights,reorder:{from,to in laneOrder=RollMath.reorder(laneOrder,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
+            RollSurface(heightTrack:heightTrack,chooseHeightTrack:{heightTrack=$0},seeking:player.seeking,order:laneOrder,laneHeight:laneHeight,laneHeights:laneHeights,reorder:{from,to in laneOrder=RollMath.reorder(laneOrder,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
                 .clipped()
@@ -101,12 +108,13 @@ struct PianoRoll: View {
             }.buttonStyle(.bordered).font(.caption)
             if player.busy {ProgressView("Preparing edited arrangement…").font(.caption)}
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
-            Text(arrangement ? "Drag lane names to reorder. PSG M/S controls the entire chip." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
+            Text(arrangement ? "Tap lane name for height; drag to reorder. PSG M/S is grouped." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
         }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
     }
 }
 
 struct RollSurface: UIViewRepresentable {
+    var heightTrack:Int?;var chooseHeightTrack:(Int)->Void;var seeking:Bool
     var order:[Int];var laneHeight:Double;var laneHeights:[Int:Double];var reorder:(Int,Int)->Void
     var notes:[FMNote];var selected:Set<Int>;var arrangement:Bool;var seconds:Double;var position:Double;var playing:Bool;var follow:Bool;var fit:Int;var tool:RollTool;var multi:Bool
     var muted:Set<Int>;var soloed:Set<Int>
@@ -128,6 +136,10 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     private var previewPosition:Double?
     private var reorderFrom:Int?
     private var reorderTo:Int?
+    private var liftedY:CGFloat?
+    private var liftOffset:CGFloat=0
+    private var playheadLayer=CALayer()
+    private var handleLayer=CALayer()
     private func timeAt(_ x:CGFloat)->Double {min(model?.seconds ?? 0,max(0,Double((x-left+ox)/sx)))}
     private func laneSize(_ id:Int)->CGFloat {sy*CGFloat(model?.laneHeight ?? 1)*CGFloat(model?.laneHeights[id] ?? 1)}
     private func laneY(_ id:Int)->CGFloat {top-oy+(model?.order.prefix(while:{$0 != id}).reduce(CGFloat(0)){$0+laneSize($1)} ?? 0)}
@@ -142,25 +154,40 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         let pan=UIPanGestureRecognizer(target:self,action:#selector(panned(_:)))
         pan.maximumNumberOfTouches=1
         let pinch=UIPinchGestureRecognizer(target:self,action:#selector(pinched(_:)))
+        playheadLayer.backgroundColor=UIColor.systemRed.cgColor;handleLayer.backgroundColor=UIColor.systemRed.cgColor
+        layer.addSublayer(playheadLayer);layer.addSublayer(handleLayer)
         tap.require(toFail:pan)
         for g in [tap,pan,pinch] {g.delegate=self;addGestureRecognizer(g)}
     }
     required init?(coder:NSCoder){fatalError("init(coder:) unsupported")}
     func update(_ m:RollSurface) {
+        let previousModel=model,oldOffset=ox
         let reset=lastFit != m.fit || lastMode != m.arrangement
         model=m;lastFit=m.fit;lastMode=m.arrangement
-        if !scrubbing,let p=previewPosition,abs(m.position-p)<0.05 {previewPosition=nil}
+        if !scrubbing && !m.seeking {previewPosition=nil}
         clamp()
         if reset {fitAll()}
         if m.follow && m.playing && dragOrigin==nil && !pinchActive && previewPosition==nil {
             let x=left+CGFloat(m.position)*sx-ox
             if x>bounds.width-30 || x<left {ox=CGFloat(m.position)*sx-(bounds.width-left)*0.25;clamp()}
         }
-        setNeedsDisplay()
+        updatePlayhead()
+        if reset || !m.playing || reorderFrom != nil {setNeedsDisplay()}
+        else if let old=previousModel, old.notes != m.notes || old.selected != m.selected || old.order != m.order || old.laneHeight != m.laneHeight || old.laneHeights != m.laneHeights || old.heightTrack != m.heightTrack || old.muted != m.muted || old.soloed != m.soloed || oldOffset != ox {setNeedsDisplay()}
+    }
+    private func updatePlayhead(){
+        guard let m=model else{return}
+        let x=left+CGFloat(previewPosition ?? m.position)*sx-ox
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        let visible=x>=left && x<=bounds.width
+        playheadLayer.isHidden = !visible;handleLayer.isHidden = !visible
+        playheadLayer.frame=CGRect(x:x-0.75,y:top,width:1.5,height:height)
+        handleLayer.frame=CGRect(x:x-3,y:top-7,width:6,height:7)
+        CATransaction.commit()
     }
     override func layoutSubviews(){
         super.layoutSubviews()
-        if bounds.size != lastSize {let first=lastSize == .zero;lastSize=bounds.size;if first{fitAll()}else{clamp()};setNeedsDisplay()}
+        if bounds.size != lastSize {let first=lastSize == .zero;lastSize=bounds.size;if first{fitAll()}else{clamp()};setNeedsDisplay();updatePlayhead()}
     }
     private var width:CGFloat{max(1,bounds.width-left)}
     private var height:CGFloat{max(1,bounds.height-top)}
@@ -222,6 +249,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                 if panMode == .resize {r.size.width=max(2,r.width+b.x-a.x)}
                 else {r.origin.x+=b.x-a.x;if !m.arrangement {r.origin.y+=b.y-a.y}}
             }
+            if m.arrangement && reorderFrom==n.channel {continue}
             if !r.intersects(viewport){continue}
             let dim=m.muted.contains(min(7,n.channel)) || (!m.soloed.isEmpty && !m.soloed.contains(min(7,n.channel)))
             let color=m.selected.contains(n.id) ? UIColor.systemYellow:trackColors[n.channel%8]
@@ -233,8 +261,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             UIColor.systemBlue.withAlphaComponent(0.2).setFill();ctx.fill(box)
             UIColor.systemBlue.setStroke();ctx.stroke(box,width:1)
         }
-        let px=left+CGFloat(previewPosition ?? m.position)*sx-ox
-        UIColor.systemRed.setStroke();ctx.setLineWidth(1.5);ctx.move(to:CGPoint(x:px,y:top));ctx.addLine(to:CGPoint(x:px,y:bounds.height));ctx.strokePath()
+
         ctx.restoreGState()
         UIColor.systemBackground.setFill();ctx.fill(CGRect(x:0,y:0,width:left,height:bounds.height));ctx.fill(CGRect(x:0,y:0,width:bounds.width,height:top))
         for t in stride(from:0.0,through:m.seconds,by:step) {
@@ -245,6 +272,8 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             for i in m.order {
                 let y=laneY(i),h=laneSize(i)
                 guard y>=top-1,y<bounds.height else{continue}
+                if m.heightTrack==i {UIColor.systemBlue.withAlphaComponent(0.18).setFill();ctx.fill(CGRect(x:0,y:y,width:left,height:h))}
+                if reorderFrom==i {UIColor.label.withAlphaComponent(0.08).setFill();ctx.fill(CGRect(x:0,y:y,width:left,height:h));continue}
                 if reorderTo==i {UIColor.systemBlue.withAlphaComponent(0.35).setFill();ctx.fill(CGRect(x:0,y:y,width:left,height:h))}
                 let name=i<6 ? "FM\(i+1)":i==6 ? "PCM":"PSG\(i-7)"
                 drawText(name,CGPoint(x:4,y:y+2),trackColors[i%8])
@@ -259,13 +288,27 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                 if y>=top && y<bounds.height && (127-i)%12==0 {drawText("C\((127-i)/12-1)",CGPoint(x:8,y:y))}
             }
         }
-        if px>=left && px<bounds.width {UIColor.systemRed.setFill();ctx.fill(CGRect(x:px-3,y:top-7,width:6,height:7))}
+        if let id=reorderFrom,let y=liftedY {
+            let h=laneSize(id),r=CGRect(x:2,y:y,width:bounds.width-4,height:h)
+            ctx.saveGState();ctx.clip(to:CGRect(x:0,y:top,width:bounds.width,height:height))
+            ctx.setShadow(offset:CGSize(width:0,height:3),blur:8,color:UIColor.black.withAlphaComponent(0.5).cgColor)
+            UIColor.systemBackground.setFill();ctx.fill(r);ctx.setShadow(offset:.zero,blur:0)
+            trackColors[id%8].withAlphaComponent(0.25).setFill();ctx.fill(r)
+            trackColors[id%8].setStroke();ctx.stroke(r,width:2)
+            drawText(id<6 ? "FM\(id+1)":id==6 ? "PCM":"PSG\(id-7)",CGPoint(x:6,y:y+3),trackColors[id%8])
+            for n in m.notes where n.channel==id {
+                var nr=self.rect(n);nr.origin.y += y-laneY(id)
+                trackColors[id%8].setFill();ctx.fill(nr.intersection(CGRect(x:left,y:y,width:width,height:h)))
+            }
+            ctx.restoreGState()
+        }
+        updatePlayhead()
     }
     @objc private func tapped(_ g:UITapGestureRecognizer){
         guard let m=model else{return};let p=g.location(in:self)
-        if p.y<top && p.x>=left {previewPosition=timeAt(p.x);setNeedsDisplay();m.seek(timeAt(p.x));return}
+        if p.y<top && p.x>=left {previewPosition=timeAt(p.x);updatePlayhead();m.seek(timeAt(p.x));return}
         if p.x<left && p.y>=top && m.arrangement {
-            if let i=laneAt(p.y) {if p.x>=50 {m.solo(min(7,i))}else if p.x>=32 {m.mute(min(7,i))}}
+            if let i=laneAt(p.y) {if p.x>=50 {m.solo(min(7,i))}else if p.x>=32 {m.mute(min(7,i))}else{m.chooseHeightTrack(i)}}
             return
         }
         if let n=hit(p) {
@@ -282,8 +325,8 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             let start=CGPoint(x:p.x-g.translation(in:self).x,y:p.y-g.translation(in:self).y)
             dragOrigin=start;dragEnd=p;dragIDs=[]
             scrubbing=start.x>=left && (start.y<top || abs(start.x-(left+CGFloat(m.position)*sx-ox))<8)
-            if scrubbing {previewPosition=timeAt(p.x);setNeedsDisplay();return}
-            if m.arrangement,start.x<32,start.y>=top,let lane=laneAt(start.y) {reorderFrom=lane;reorderTo=lane;return}
+            if scrubbing {previewPosition=timeAt(p.x);updatePlayhead();return}
+            if m.arrangement,start.x<32,start.y>=top,let lane=laneAt(start.y) {reorderFrom=lane;reorderTo=lane;liftOffset=start.y-laneY(lane);liftedY=p.y-liftOffset;UIImpactFeedbackGenerator(style:.medium).impactOccurred();setNeedsDisplay();return}
             if m.tool == .box {panMode = .box}
             else if m.tool != .pan,let n=hit(start) {
                 panMode=m.tool
@@ -292,14 +335,14 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             g.setTranslation(.zero,in:self)
         case .changed:
             if scrubbing {previewPosition=timeAt(p.x);setNeedsDisplay();return}
-            if reorderFrom != nil {reorderTo=laneAt(p.y) ?? (p.y<top ? m.order.first:m.order.last);setNeedsDisplay();return}
+            if reorderFrom != nil {liftedY=p.y-liftOffset;reorderTo=laneAt(p.y) ?? (p.y<top ? m.order.first:m.order.last);setNeedsDisplay();return}
             if panMode == .pan {
-                let d=g.translation(in:self);ox-=d.x;oy-=d.y;clamp();g.setTranslation(.zero,in:self)
+                let d=g.translation(in:self);ox-=d.x;oy-=d.y;clamp();updatePlayhead();g.setTranslation(.zero,in:self)
             } else {dragEnd=p}
             setNeedsDisplay()
         case .ended:
             if scrubbing {let t=timeAt(p.x);previewPosition=t;m.seek(t)}
-            if let from=reorderFrom,let to=reorderTo {m.reorder(from,to);reorderFrom=nil;reorderTo=nil;dragOrigin=nil;dragEnd=nil;setNeedsDisplay();return}
+            if let from=reorderFrom,let to=reorderTo {m.reorder(from,to);reorderFrom=nil;reorderTo=nil;liftedY=nil;dragOrigin=nil;dragEnd=nil;setNeedsDisplay();return}
             if !scrubbing,let a=dragOrigin {
                 let dx=p.x-a.x,dy=p.y-a.y
                 if panMode == .box {
@@ -328,7 +371,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             sx=min(1600,max(width/CGFloat(m.seconds),pinchScale.x*g.scale))
             sy=min(m.arrangement ? 180:48,max(m.arrangement ? height/CGFloat(m.order.count):2,pinchScale.y*g.scale))
             ox=RollMath.anchoredOffset(point:p.x,origin:left,oldOffset:pinchContent.x*pinchScale.x-(p.x-left),oldScale:pinchScale.x,newScale:sx,extent:contentWidth,viewport:width)
-            oy=RollMath.anchoredOffset(point:p.y,origin:top,oldOffset:pinchContent.y*pinchScale.y-(p.y-top),oldScale:pinchScale.y,newScale:sy,extent:contentHeight,viewport:height);setNeedsDisplay()
+            oy=RollMath.anchoredOffset(point:p.y,origin:top,oldOffset:pinchContent.y*pinchScale.y-(p.y-top),oldScale:pinchScale.y,newScale:sy,extent:contentHeight,viewport:height);updatePlayhead();setNeedsDisplay()
         case .ended,.cancelled,.failed:pinchActive=false
         default:break
         }
