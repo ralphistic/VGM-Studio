@@ -81,6 +81,8 @@ func render(_ url: URL) throws -> RenderResult {
     @Published var position = 0.0
     @Published var duration = 0.0
     @Published var score: FMScore?
+    @Published var editedNotes: [FMNote] = []
+    @Published var revision = 0
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
     @Published var editedPreview = false
@@ -121,6 +123,8 @@ func render(_ url: URL) throws -> RenderResult {
                 if let originalOutput, originalOutput != output { try? FileManager.default.removeItem(at: originalOutput) }
                 originalOutput = result.url
                 score = parsed
+                editedNotes = parsed?.notes ?? []
+                revision += 1
                 editorMessage = editorError
                 editedPreview = false
                 audio = next
@@ -136,7 +140,7 @@ func render(_ url: URL) throws -> RenderResult {
             }
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
-    func audition(channel: Int, notes: [FMNote]) async {
+    func audition(channel: Int, notes: [FMNote], from time: Double = 0) async {
         guard !busy, let score else { return }
         busy = true; error = nil; audio?.pause(); sync()
         defer { busy = false }
@@ -153,7 +157,7 @@ func render(_ url: URL) throws -> RenderResult {
                 guard next.prepareToPlay() else { throw PlaybackError(message:"Edited audio preparation failed") }
                 if let output, output != originalOutput { try? FileManager.default.removeItem(at: output) }
                 audio = next; output = result.url; editedPreview = true
-                duration = next.duration; position = 0
+                duration = next.duration; next.currentTime = min(max(0,time),max(0,next.duration-0.01)); position = next.currentTime
                 if !next.play() { error = "Edited playback failed" }
                 sync()
             } catch { try? FileManager.default.removeItem(at: result.url); throw error }
@@ -218,7 +222,7 @@ struct StudioView: View {
                 }
                 Section("Note editor") {
                     if let score = player.score {
-                        NavigationLink("Open FM piano roll") { PianoRoll(player: player, score: score) }.disabled(player.busy)
+                        NavigationLink("Open FM piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
                     } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }
