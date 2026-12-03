@@ -136,3 +136,17 @@ let changedTone=psgParsed.notes.first{$0.channel==8}!
 require(changedTone.start==100 && changedTone.patch[0]==258,"PSG timing/pitch edit failed")
 require(psgParsed.notes.first{$0.channel==6}?.patch==drum.patch,"PSG edit damaged DAC")
 print("PASS: lane reordering, PCM extraction and timing edit, PSG extraction and transposition, cross-channel preservation")
+
+// One semitone is one grid row; tapping below half a row leaves pitch unchanged.
+let grid=RollMath.pitchRange([60,64])
+let row=RollMath.semitoneHeight(grid,height:130)
+require(abs(RollMath.pitchY(60,range:grid,height:130)-RollMath.pitchY(61,range:grid,height:130)-row)<0.001,"Grid/drag spacing mismatch")
+require(RollMath.pitchDelta(-row,step:row)==1 && RollMath.pitchDelta(row,step:row)==(-1),"Vertical drag direction or interval incorrect")
+require(RollMath.pitchDelta(-row*0.49,step:row)==0 && RollMath.pitchDelta(-row*0.51,step:row)==1,"Half-step snapping threshold incorrect")
+require(RollMath.pitchRange([0]).lowerBound==0 && RollMath.pitchRange([127]).upperBound==127,"Edge pitches not visible")
+let upperNote=FMNote(id:10001,channel:0,start:0,end:1000,pitch:126,patch:n.patch)
+let drumAtLimit=FMNote(id:10002,channel:6,start:0,end:3,pitch:127,patch:drum.patch)
+let mixed=RollMath.transform([upperNote,drumAtLimit],ids:[upperNote.id,drumAtLimit.id],dt:100,dp:4,resize:0)
+require(mixed[0].shift==1 && mixed[1].shift==0,"Mixed edit mishandled pitch bounds or transposed percussion")
+require(mixed.allSatisfy{$0.offset==100},"Mixed edit did not move both events in time")
+print("PASS: semitone geometry, snapping, MIDI bounds and mixed pitched/percussion edits")

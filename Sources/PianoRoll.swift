@@ -145,7 +145,12 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     private func laneY(_ id:Int)->CGFloat {top-oy+(model?.order.prefix(while:{$0 != id}).reduce(CGFloat(0)){$0+laneSize($1)} ?? 0)}
     private func laneAt(_ y:CGFloat)->Int? {model?.order.first{y>=laneY($0) && y<laneY($0)+laneSize($0)}}
     private var pitchRanges:[Int:ClosedRange<Int>]=[:]
-    private var dragStep:CGFloat=1
+    private var dragStep:CGFloat?
+    private func dragEdit(from start:CGPoint,to end:CGPoint)->(dt:Int,dp:Int,resize:Int) {
+        let samples=Int((Double((end.x-start.x)/sx)*44100).rounded())
+        if panMode == .resize {return (0,0,samples)}
+        return (samples,dragStep.map{RollMath.pitchDelta(end.y-start.y,step:$0)} ?? 0,0)
+    }
     private var pinchActive=false
     private var pinchContent=CGPoint.zero, pinchScale=CGPoint.zero
     private var lastSize=CGSize.zero
@@ -253,7 +258,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                 for pitch in range {
                     let line=y+RollMath.pitchY(pitch,range:range,height:h)
                     if line<top || line>bounds.height {continue}
-                    if step<2 && pitch%12 != 0 {continue}
+                    if step*contentScaleFactor<1 && pitch%12 != 0 {continue}
                     ctx.setStrokeColor(UIColor.label.withAlphaComponent(pitch%12==0 ? 0.30:0.12).cgColor);ctx.setLineWidth(pitch%12==0 ? 0.8:0.3)
                     ctx.move(to:CGPoint(x:left,y:line));ctx.addLine(to:CGPoint(x:bounds.width,y:line));ctx.strokePath()
                     if pitch%12==0 && step>=1.5 {drawText("C\(pitch/12-1)",CGPoint(x:left+2,y:line-10),.secondaryLabel,8)}
@@ -267,12 +272,13 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             if x>=left && x<bounds.width {ctx.move(to:CGPoint(x:x,y:top));ctx.addLine(to:CGPoint(x:x,y:bounds.height))}
         }
         ctx.strokePath()
-        for n in m.notes {
-            var r=self.rect(n)
-            if let a=dragOrigin,let b=dragEnd,dragIDs.contains(n.id),panMode == .move || panMode == .resize {
-                if panMode == .resize {r.size.width=max(2,r.width+b.x-a.x)}
-                else {r.origin.x+=b.x-a.x; if RollMath.pitched(n.channel) {let dp=RollMath.pitchDelta(b.y-a.y,step:dragStep);let step=m.arrangement ? RollMath.semitoneHeight(pitchRanges[n.channel] ?? 48...72,height:laneSize(n.channel)):sy;r.origin.y-=CGFloat(dp)*step}}
-            }
+        let previewNotes:[FMNote]
+        if let a=dragOrigin,let b=dragEnd,panMode == .move || panMode == .resize {
+            let edit=dragEdit(from:a,to:b)
+            previewNotes=RollMath.transform(m.notes,ids:dragIDs,dt:edit.dt,dp:edit.dp,resize:edit.resize)
+        } else {previewNotes=m.notes}
+        for n in previewNotes {
+            let r=self.rect(n)
             if m.arrangement && reorderFrom==n.channel {continue}
             if !r.intersects(viewport){continue}
             let dim=m.muted.contains(min(7,n.channel)) || (!m.soloed.isEmpty && !m.soloed.contains(min(7,n.channel)))
@@ -355,7 +361,9 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             else if m.tool != .pan,let n=hit(start) {
                 panMode=m.tool
                 dragIDs=m.selected.contains(n.id) ? m.selected:[n.id];m.select(dragIDs)
-                dragStep=m.arrangement ? RollMath.semitoneHeight(pitchRanges[n.channel] ?? 48...72,height:laneSize(n.channel)):sy
+                dragStep=RollMath.pitched(n.channel)
+                    ? (m.arrangement ? RollMath.semitoneHeight(pitchRanges[n.channel] ?? 48...72,height:laneSize(n.channel)):sy)
+                    : nil
             }else{panMode = .pan}
             g.setTranslation(.zero,in:self)
         case .changed:
@@ -369,14 +377,12 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             if scrubbing {let t=timeAt(p.x);previewPosition=t;m.seek(t)}
             if let from=reorderFrom,let to=reorderTo {m.reorder(from,to);reorderFrom=nil;reorderTo=nil;liftedY=nil;dragOrigin=nil;dragEnd=nil;setNeedsDisplay();return}
             if !scrubbing,let a=dragOrigin {
-                let dx=p.x-a.x,dy=p.y-a.y
                 if panMode == .box {
                     let ids=RollMath.box(a,p,rects:m.notes.map{($0.id,rect($0))})
                     m.select(m.multi ? m.selected.union(ids):ids)
                 } else if panMode == .move || panMode == .resize {
-                    let dt=Int((Double(dx/sx)*44100).rounded())
-                    let dp=RollMath.pitchDelta(dy,step:dragStep)
-                    if panMode == .resize {m.edit(0,0,dt)}else{m.edit(dt,dp,0)}
+                    let edit=dragEdit(from:a,to:p)
+                    m.edit(edit.dt,edit.dp,edit.resize)
                 }
             }
             scrubbing=false;dragOrigin=nil;dragEnd=nil;dragIDs=[];setNeedsDisplay()
