@@ -79,6 +79,8 @@ func render(_ url: URL) throws -> RenderResult {
     @Published var error: String?
     @Published var output: URL?
     @Published var position = 0.0
+    @Published private(set) var seeking = false
+    private var seekSerial = 0
     @Published var duration = 0.0
     @Published var score: FMScore?
     @Published var editedNotes: [FMNote] = []
@@ -97,7 +99,7 @@ func render(_ url: URL) throws -> RenderResult {
     var hasLive: Bool { live != nil }
     private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
-    func solo(_ i:Int) { if soloed.contains(i) { soloed.remove(i) } else { soloed.insert(i) }; live?.setMask(muteMask) }
+    func solo(_ i:Int) { soloed = RollMath.exclusiveSolo(soloed,i); live?.setMask(muteMask) }
     func clearMix() { muted=[];soloed=[];live?.setMask(0) }
     func load(_ url: URL) async {
         guard !busy else { return }
@@ -105,6 +107,7 @@ func render(_ url: URL) throws -> RenderResult {
         defer { busy = false }
         error = nil
         importStatus = "Reading selected file…"
+        invalidateSeek()
         live?.pause()
         audio?.pause()
         playing = false
@@ -170,7 +173,7 @@ func render(_ url: URL) throws -> RenderResult {
             } catch {self.error=error.localizedDescription}
             return
         }
-        busy=true;error=nil;live?.pause();audio?.pause();sync()
+        invalidateSeek();busy=true;error=nil;live?.pause();audio?.pause();sync()
         defer{busy=false}
         let notes=editedNotes, parsed=score, seconds=duration
         do {
@@ -187,7 +190,7 @@ func render(_ url: URL) throws -> RenderResult {
     }
     func restoreOriginal() {
         guard !busy,let sourceData else{return}
-        live?.pause(); audio?.pause()
+        invalidateSeek();live?.pause(); audio?.pause()
         do {
             let next=try LiveAudio(data:sourceData,seconds:duration)
             next.setMask(muteMask);try next.seek(position)
@@ -208,17 +211,37 @@ func render(_ url: URL) throws -> RenderResult {
         sync()
     }
     func stop() {
+        invalidateSeek()
         if let live {live.pause();try? live.seek(0)} else {audio?.stop();audio?.currentTime=0}
         sync()
     }
+    private func invalidateSeek() {
+        seekSerial += 1; seeking=false; live?.cancelSeek()
+    }
     func seek(_ time:Double) {
-        if let live {do {try live.seek(time)} catch {self.error=error.localizedDescription}}
-        else {audio?.currentTime=time}
-        sync()
+        let target=min(duration,max(0,time))
+        if let live {
+            seekSerial+=1;let token=seekSerial
+            seeking=true;position=target
+            live.seekAsync(target) { [weak self,weak live] success,message in
+                guard let self, let live, self.live === live,self.seekSerial==token else{return}
+                self.seeking=false
+                if !success {self.error=message ?? "Seek failed"}
+                self.sync()
+            }
+        } else {audio?.currentTime=target;sync()}
     }
     func sync() {
-        if let live {playing=live.playing;position=live.position}
-        else {playing=audio?.isPlaying ?? false;position=audio?.currentTime ?? 0}
+        if let live {
+            let state=live.playing
+            if playing != state {playing=state}
+            if !seeking {let p=live.position;if abs(p-position)>0.001 {position=p}}
+        } else {
+            let state=audio?.isPlaying ?? false
+            if playing != state {playing=state}
+            let p=audio?.currentTime ?? 0
+            if abs(p-position)>0.001 {position=p}
+        }
     }
 
 }
