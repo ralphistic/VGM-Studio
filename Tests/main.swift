@@ -51,3 +51,14 @@ require(a>100 && abs(b/a-2)<0.04,"Rendered pitch did not double: original=\(a), 
 require(rms(original,45000,47000)>20 && rms(changed,45000,47000)<5,"Rendered note onset did not move")
 require(score.notes[0].shift==0 && score.notes[0].offset==0,"Original mutated")
 print("PASS: boundaries, patch, edited register timing/pitch, audible octave, delayed onset, source preservation")
+
+var overlap = score.notes
+var second = FMNote(id:99,channel:0,start:80000,end:110000,pitch:n.pitch+7,patch:n.patch)
+overlap.append(second)
+let overlapData = try score.audition(channel:0,edited:overlap)
+let resolved = try FMScore.parse(overlapData)
+require(resolved.notes.count==2 && resolved.notes[0].end==80000 && resolved.notes[1].start==80000,"Overlap policy failed")
+let overlapPCM = try audio(overlapData)
+require(rms(overlapPCM,90000,100000)>20,"Overlap render silent")
+require(overlap[0].end==88200,"Overlap changed editable data")
+print("PASS: overlapping notes render with deterministic truncation")
