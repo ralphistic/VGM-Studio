@@ -144,6 +144,8 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     private func laneSize(_ id:Int)->CGFloat {sy*CGFloat(model?.laneHeight ?? 1)*CGFloat(model?.laneHeights[id] ?? 1)}
     private func laneY(_ id:Int)->CGFloat {top-oy+(model?.order.prefix(while:{$0 != id}).reduce(CGFloat(0)){$0+laneSize($1)} ?? 0)}
     private func laneAt(_ y:CGFloat)->Int? {model?.order.first{y>=laneY($0) && y<laneY($0)+laneSize($0)}}
+    private var pitchRanges:[Int:ClosedRange<Int>]=[:]
+    private var dragStep:CGFloat=1
     private var pinchActive=false
     private var pinchContent=CGPoint.zero, pinchScale=CGPoint.zero
     private var lastSize=CGSize.zero
@@ -164,6 +166,14 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         let previousModel=model,oldOffset=ox
         let reset=lastFit != m.fit || lastMode != m.arrangement
         model=m;lastFit=m.fit;lastMode=m.arrangement
+        if reset || previousModel?.notes != m.notes {
+            for i in m.order where RollMath.pitched(i) {
+                let pitches=m.notes.filter{$0.channel==i}.map{Int($0.pitch.rounded())+$0.shift}
+                let range=RollMath.pitchRange(pitches)
+                if reset || pitchRanges[i]==nil {pitchRanges[i]=range}
+                else if let old=pitchRanges[i] {pitchRanges[i]=min(old.lowerBound,range.lowerBound)...max(old.upperBound,range.upperBound)}
+            }
+        }
         if !scrubbing && !m.seeking {previewPosition=nil}
         clamp()
         if reset {fitAll()}
@@ -209,8 +219,11 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         let w=max(2,CGFloat(n.end-n.start+n.resize)/44100*sx)
         let pitch=CGFloat(Int(n.pitch.rounded())+n.shift)
         if model?.arrangement == true {
-            let lane=laneSize(n.channel),h=max(2,lane/22)
-            return CGRect(x:x,y:laneY(n.channel)+lane*0.85-pitch/127*lane*0.7,width:w,height:h)
+            let lane=laneSize(n.channel)
+            guard RollMath.pitched(n.channel) else {return CGRect(x:x,y:laneY(n.channel)+lane*0.2,width:w,height:max(2,lane*0.6))}
+            let range=pitchRanges[n.channel] ?? 48...72
+            let step=RollMath.semitoneHeight(range,height:lane),h=max(1,min(step,step*0.85))
+            return CGRect(x:x,y:laneY(n.channel)+RollMath.pitchY(Int(pitch),range:range,height:lane)-h/2,width:w,height:h)
         }
         return CGRect(x:x,y:top+(127-pitch)*sy-oy,width:w,height:max(2,sy-1))
     }
@@ -235,6 +248,17 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             guard y+h>=top,y<bounds.height else{continue}
             UIColor.label.withAlphaComponent(i%2==0 ? 0.055:0.015).setFill()
             ctx.fill(CGRect(x:left,y:y,width:width,height:h))
+            if m.arrangement,let range=pitchRanges[id],RollMath.pitched(id) {
+                let step=RollMath.semitoneHeight(range,height:h)
+                for pitch in range {
+                    let line=y+RollMath.pitchY(pitch,range:range,height:h)
+                    if line<top || line>bounds.height {continue}
+                    if step<2 && pitch%12 != 0 {continue}
+                    ctx.setStrokeColor(UIColor.label.withAlphaComponent(pitch%12==0 ? 0.30:0.12).cgColor);ctx.setLineWidth(pitch%12==0 ? 0.8:0.3)
+                    ctx.move(to:CGPoint(x:left,y:line));ctx.addLine(to:CGPoint(x:bounds.width,y:line));ctx.strokePath()
+                    if pitch%12==0 && step>=1.5 {drawText("C\(pitch/12-1)",CGPoint(x:left+2,y:line-10),.secondaryLabel,8)}
+                }
+            }
         }
         let step:Double=sx<4 ? 15:sx<12 ? 5:sx<40 ? 2:sx<150 ? 1:0.25
         ctx.setStrokeColor(UIColor.separator.cgColor);ctx.setLineWidth(0.5)
@@ -247,7 +271,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             var r=self.rect(n)
             if let a=dragOrigin,let b=dragEnd,dragIDs.contains(n.id),panMode == .move || panMode == .resize {
                 if panMode == .resize {r.size.width=max(2,r.width+b.x-a.x)}
-                else {r.origin.x+=b.x-a.x;if !m.arrangement {r.origin.y+=b.y-a.y}}
+                else {r.origin.x+=b.x-a.x; if RollMath.pitched(n.channel) {let dp=RollMath.pitchDelta(b.y-a.y,step:dragStep);let step=m.arrangement ? RollMath.semitoneHeight(pitchRanges[n.channel] ?? 48...72,height:laneSize(n.channel)):sy;r.origin.y-=CGFloat(dp)*step}}
             }
             if m.arrangement && reorderFrom==n.channel {continue}
             if !r.intersects(viewport){continue}
@@ -315,7 +339,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             var s=m.multi ? m.selected:Set<Int>()
             if m.multi && s.contains(n.id){s.remove(n.id)}else{s.insert(n.id)}
             m.select(s)
-        } else if p.x>=left && p.y>=top {if !m.multi {m.select([])};previewPosition=timeAt(p.x);setNeedsDisplay();m.seek(timeAt(p.x))}
+        } else if p.x>=left && p.y>=top {if !m.multi {m.select([])};previewPosition=timeAt(p.x);updatePlayhead();m.seek(timeAt(p.x))}
     }
     @objc private func panned(_ g:UIPanGestureRecognizer) {
         guard let m=model,!pinchActive else{return}
@@ -331,10 +355,11 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             else if m.tool != .pan,let n=hit(start) {
                 panMode=m.tool
                 dragIDs=m.selected.contains(n.id) ? m.selected:[n.id];m.select(dragIDs)
+                dragStep=m.arrangement ? RollMath.semitoneHeight(pitchRanges[n.channel] ?? 48...72,height:laneSize(n.channel)):sy
             }else{panMode = .pan}
             g.setTranslation(.zero,in:self)
         case .changed:
-            if scrubbing {previewPosition=timeAt(p.x);setNeedsDisplay();return}
+            if scrubbing {previewPosition=timeAt(p.x);updatePlayhead();return}
             if reorderFrom != nil {liftedY=p.y-liftOffset;reorderTo=laneAt(p.y) ?? (p.y<top ? m.order.first:m.order.last);setNeedsDisplay();return}
             if panMode == .pan {
                 let d=g.translation(in:self);ox-=d.x;oy-=d.y;clamp();updatePlayhead();g.setTranslation(.zero,in:self)
@@ -350,7 +375,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
                     m.select(m.multi ? m.selected.union(ids):ids)
                 } else if panMode == .move || panMode == .resize {
                     let dt=Int((Double(dx/sx)*44100).rounded())
-                    let dp=m.arrangement ? 0:Int((-dy/sy).rounded())
+                    let dp=RollMath.pitchDelta(dy,step:dragStep)
                     if panMode == .resize {m.edit(0,0,dt)}else{m.edit(dt,dp,0)}
                 }
             }
