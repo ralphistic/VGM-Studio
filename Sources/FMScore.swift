@@ -10,6 +10,7 @@ struct FMNote: Identifiable, Codable {
     let patch: [Int]
     var shift = 0
     var offset = 0
+    var resize = 0
 }
 struct FMScore {
     let notes: [FMNote]
@@ -90,10 +91,16 @@ struct FMScore {
         // Static note-start patches; pitch automation is intentionally not reconstructed yet.
         var events = [(Int,Int,Int)]()
         var lastEnd = 0
-        let selected = edited.filter{$0.channel == channel}.sorted{$0.start+$0.offset < $1.start+$1.offset}
-        for n in selected {
-            let start = max(0,n.start+n.offset), end = max(start+1,n.end+n.offset)
-            guard start >= lastEnd else { throw PlaybackError(message:"Overlapping notes on this monophonic channel") }
+        let selected = edited.filter{$0.channel == channel}.sorted {
+            let a = $0.start+$0.offset, b = $1.start+$1.offset
+            return a == b ? $0.id < $1.id : a < b
+        }
+        for (index,n) in selected.enumerated() {
+            let start = max(0,n.start+n.offset)
+            let next = index+1 < selected.count ? max(0,selected[index+1].start+selected[index+1].offset) : 44100*60
+            let end = min(next, min(44100*60,max(start+1,n.end+n.offset+n.resize)))
+            // Last onset wins, including simultaneous onsets. Never mutate edited data.
+            guard end > start else { continue }
             lastEnd = end
             let hz = 440*pow(2,(n.pitch+Double(n.shift)-69)/12)
             var best = (Double.infinity,0,0)
