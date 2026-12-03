@@ -7,7 +7,7 @@ struct FMNote: Identifiable, Codable, Equatable {
     let start: Int
     let end: Int
     let pitch: Double
-    let patch: [Int]
+    var patch: [Int]
     var shift = 0
     var offset = 0
     var resize = 0
@@ -306,5 +306,37 @@ extension FMScore {
         func put(_ p:Int,_ v:Int){for i in 0..<4 {out[p+i]=UInt8(truncatingIfNeeded:v>>(8*i))}}
         put(4,out.count-4);put(20,0);put(24,finish);put(28,0);put(32,0)
         return Data(out)
+    }
+}
+
+struct FMInstrument: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var patch: [Int]
+    var valid: Bool { patch.count == 30 && patch.allSatisfy{(0...255).contains($0)} }
+    static func extract(_ notes:[FMNote])->[FMInstrument] {
+        var seen=Set<[Int]>()
+        var result=[FMInstrument]()
+        for n in notes where (0..<6).contains(n.channel) && n.patch.count==30 {
+            if seen.insert(n.patch).inserted {
+                result.append(FMInstrument(name:"FM \(n.channel+1) · Patch \(result.count+1)",patch:n.patch))
+            }
+        }
+        return result
+    }
+    func applying(to notes:[FMNote],ids:Set<Int>)->[FMNote] {
+        guard valid else{return notes}
+        return notes.map { n in
+            guard ids.contains(n.id),(0..<6).contains(n.channel) else{return n}
+            var edited=n;edited.patch=patch;return edited
+        }
+    }
+    func value(_ index:Int,_ shift:Int,_ mask:Int)->Int {
+        guard valid,(0..<30).contains(index) else{return 0}
+        return (patch[index]>>shift)&mask
+    }
+    mutating func set(_ index:Int,_ shift:Int,_ mask:Int,_ value:Int) {
+        guard valid,(0..<30).contains(index) else{return}
+        patch[index]=(patch[index]&(~(mask<<shift)))|((value&mask)<<shift)
     }
 }
