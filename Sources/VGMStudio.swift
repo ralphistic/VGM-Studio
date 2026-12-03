@@ -95,13 +95,7 @@ func render(_ url: URL) throws -> RenderResult {
     @Published var muted: Set<Int> = []
     @Published var soloed: Set<Int> = []
     var hasLive: Bool { live != nil }
-    private var muteMask: Int32 {
-        var mask: Int32 = 0
-        for i in 0..<min(voices.count,31) {
-            if muted.contains(i) || (!soloed.isEmpty && !soloed.contains(i)) { mask |= Int32(1) << i }
-        }
-        return mask
-    }
+    private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
     func solo(_ i:Int) { if soloed.contains(i) { soloed.remove(i) } else { soloed.insert(i) }; live?.setMask(muteMask) }
     func clearMix() { muted=[];soloed=[];live?.setMask(0) }
