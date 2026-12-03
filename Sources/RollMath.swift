@@ -60,3 +60,22 @@ extension RollMath {
         current == [channel] ? [] : [channel]
     }
 }
+
+extension RollMath {
+    static func pitched(_ channel:Int)->Bool { channel<6 || (8...10).contains(channel) }
+    static func pitchRange(_ pitches:[Int])->ClosedRange<Int> {
+        let lo=min(127,max(0,(pitches.min() ?? 48)-3))
+        let hi=min(127,max(0,(pitches.max() ?? 72)+3))
+        let lower=max(0,min(lo,hi-12))
+        return lower...min(127,max(hi,lower+12))
+    }
+    static func semitoneHeight(_ range:ClosedRange<Int>,height:CGFloat)->CGFloat {
+        max(0.01,height/CGFloat(range.count))
+    }
+    static func pitchY(_ pitch:Int,range:ClosedRange<Int>,height:CGFloat)->CGFloat {
+        (CGFloat(range.upperBound-pitch)+0.5)*semitoneHeight(range,height:height)
+    }
+    static func pitchDelta(_ dy:CGFloat,step:CGFloat)->Int {
+        Int((-dy/max(0.01,step)).rounded())
+    }
+}
