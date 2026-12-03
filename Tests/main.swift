@@ -62,3 +62,46 @@ let overlapPCM = try audio(overlapData)
 require(rms(overlapPCM,90000,100000)>20,"Overlap render silent")
 require(overlap[0].end==88200,"Overlap changed editable data")
 print("PASS: overlapping notes render with deterministic truncation")
+
+let rects:[(Int,CGRect)] = [(1,CGRect(x:20,y:30,width:12,height:10)),(2,CGRect(x:34,y:30,width:12,height:10)),(3,CGRect(x:70,y:60,width:10,height:10))]
+require(RollMath.hit(CGPoint(x:31,y:35),rects:rects)==1,"Exact hit lost to neighbor")
+require(RollMath.hit(CGPoint(x:35,y:35),rects:rects)==2,"Second note hit incorrect")
+require(RollMath.hit(CGPoint(x:90,y:90),rects:rects)==nil,"Empty hit selected note")
+require(RollMath.box(CGPoint(x:48,y:45),CGPoint(x:18,y:25),rects:rects)==Set([1,2]),"Reverse marquee failed")
+let anchor=RollMath.anchoredOffset(point:180,origin:68,oldOffset:100,oldScale:10,newScale:30,extent:1800,viewport:300)
+require(abs((180-68+anchor)/30-(180-68+100)/10)<0.0001,"Pinch anchor drift")
+let moved=RollMath.transform(overlap,ids:[n.id,99],dt:441,dp:1,resize:100)
+require(moved.allSatisfy{$0.offset==441 && $0.shift==1 && $0.resize==100},"Group transform failed")
+require(RollMath.transform(overlap,ids:[],dt:100,dp:1,resize:10)==overlap,"Empty selection altered data")
+require(RollMath.mask(count:8,muted:[1],soloed:[])==2,"Mute mask incorrect")
+require(RollMath.mask(count:8,muted:[],soloed:[2])==251,"Solo mask incorrect")
+require(RollMath.mask(count:8,muted:[2],soloed:[2])==255,"Mute precedence incorrect")
+print("PASS: exact hit, empty hit, reverse marquee, anchored zoom, group edit, mute and solo masks")
+
+// Two independent FM channels at different pitches, using the same audible fixture patch.
+var dual=[UInt8](input.prefix(64))
+func write(_ reg:Int,_ value:Int){dual += [0x52,UInt8(reg),UInt8(value)]}
+for c in 0...1 {
+    for o in [0,4,8,12] {write(0x30+o+c,1);write(0x40+o+c,o==12 ? 0:127);write(0x50+o+c,31);write(0x80+o+c,15)}
+    write(0xb0+c,7);write(0xb4+c,192);write(0xa4+c,0x22);write(0xa0+c,c==0 ? 0x84:0x40)
+}
+dual += [0x61,0x44,0xac]
+write(0x28,240);write(0x28,241)
+dual += [0x61,0x44,0xac]
+write(0x28,0);write(0x28,1)
+dual += [0x61,0x44,0xac,0x66]
+for i in 0..<4 {dual[4+i]=UInt8(truncatingIfNeeded:(dual.count-4)>>(8*i))}
+let dualSource=Data(dual), dualScore=try FMScore.parse(dualSource)
+require(dualScore.notes.count==2,"Two-channel fixture parse")
+let unchanged=try dualScore.arrangement(source:dualSource,edited:dualScore.notes)
+require(unchanged==dualSource,"Unedited arrangement not byte identical")
+let dualEdited=RollMath.transform(dualScore.notes,ids:Set(dualScore.notes.filter{$0.channel==0}.map{$0.id}),dt:4410,dp:12,resize:0)
+let dualOutput=try dualScore.arrangement(source:dualSource,edited:dualEdited)
+let dualParsed=try FMScore.parse(dualOutput)
+let oldOther=dualScore.notes.first{$0.channel==1}!, newOther=dualParsed.notes.first{$0.channel==1}!
+require(oldOther.start==newOther.start && oldOther.end==newOther.end && oldOther.pitch==newOther.pitch && oldOther.patch==newOther.patch,"Unedited channel altered")
+let editedVoice=dualParsed.notes.first{$0.channel==0}!
+require(editedVoice.start==48510 && abs(editedVoice.pitch-dualScore.notes.first{$0.channel==0}!.pitch-12)<0.05,"Arrangement edit not encoded")
+let dualPCM=try audio(dualOutput)
+require(rms(dualPCM,55000,75000)>20,"Multichannel arrangement silent")
+print("PASS: multichannel edit, unchanged channel and byte-identical no-edit source")
