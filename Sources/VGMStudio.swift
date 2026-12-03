@@ -89,16 +89,33 @@ func render(_ url: URL) throws -> RenderResult {
     private var originalOutput: URL?
 
     private var audio: AVAudioPlayer?
+    private var sourceData: Data?
+    private var live: LiveAudio?
+    private var liveNotes: [FMNote]?
+    @Published var muted: Set<Int> = []
+    @Published var soloed: Set<Int> = []
+    var hasLive: Bool { live != nil }
+    private var muteMask: Int32 {
+        var mask: Int32 = 0
+        for i in 0..<min(voices.count,31) {
+            if muted.contains(i) || (!soloed.isEmpty && !soloed.contains(i)) { mask |= Int32(1) << i }
+        }
+        return mask
+    }
+    func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
+    func solo(_ i:Int) { if soloed.contains(i) { soloed.remove(i) } else { soloed.insert(i) }; live?.setMask(muteMask) }
+    func clearMix() { muted=[];soloed=[];live?.setMask(0) }
     func load(_ url: URL) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         error = nil
         importStatus = "Reading selected file…"
+        live?.pause()
         audio?.pause()
         playing = false
         do {
-            let (result, parsed, editorError) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?) in
+            let (result, parsed, editorError, source) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data) in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
@@ -111,8 +128,9 @@ func render(_ url: URL) throws -> RenderResult {
                 if let coordinationError { throw coordinationError }
                 if let copyError { throw copyError }
                 let result = try render(local)
-                do { return (result, try FMScore.parse(Data(contentsOf: local)), nil) }
-                catch { return (result, nil, error.localizedDescription) }
+                let source = try Data(contentsOf:local)
+                do { return (result, try FMScore.parse(source), nil, source) }
+                catch { return (result, nil, error.localizedDescription, source) }
             }.value
             do {
                 let next = try AVAudioPlayer(contentsOf: result.url)
@@ -122,6 +140,8 @@ func render(_ url: URL) throws -> RenderResult {
                 if let output { try? FileManager.default.removeItem(at: output) }
                 if let originalOutput, originalOutput != output { try? FileManager.default.removeItem(at: originalOutput) }
                 originalOutput = result.url
+                live?.pause(); live=nil; liveNotes=nil
+                sourceData=source; muted=[];soloed=[]
                 score = parsed
                 editedNotes = parsed?.notes ?? []
                 revision += 1
@@ -132,6 +152,8 @@ func render(_ url: URL) throws -> RenderResult {
                 voices = result.voices
                 filename = url.lastPathComponent
                 duration = next.duration
+                do { live = try LiveAudio(data:source,seconds:next.duration); liveNotes=parsed?.notes }
+                catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
                 position = 0
                 importStatus = "Loaded"
             } catch {
@@ -141,54 +163,70 @@ func render(_ url: URL) throws -> RenderResult {
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
     func audition(channel: Int, notes: [FMNote], from time: Double = 0) async {
-        guard !busy, let score else { return }
-        busy = true; error = nil; audio?.pause(); sync()
-        defer { busy = false }
-        do {
-            let data = try score.audition(channel: channel, edited: notes)
-            let result = try await Task.detached(priority: .userInitiated) {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".vgm")
-                defer { try? FileManager.default.removeItem(at: url) }
-                try data.write(to: url)
-                return try render(url)
-            }.value
+        await playArrangement(from:time)
+    }
+    func playArrangement(from time:Double? = nil) async {
+        guard !busy, let sourceData else { return }
+        let target=time ?? position
+        if let live, liveNotes == editedNotes {
             do {
-                let next = try AVAudioPlayer(contentsOf: result.url)
-                guard next.prepareToPlay() else { throw PlaybackError(message:"Edited audio preparation failed") }
-                if let output, output != originalOutput { try? FileManager.default.removeItem(at: output) }
-                audio = next; output = result.url; editedPreview = true
-                duration = next.duration; next.currentTime = min(max(0,time),max(0,next.duration-0.01)); position = next.currentTime
-                if !next.play() { error = "Edited playback failed" }
+                if let time { try live.seek(time) }
+                if live.playing {live.pause()} else {try live.play()}
                 sync()
-            } catch { try? FileManager.default.removeItem(at: result.url); throw error }
-        } catch { self.error = error.localizedDescription }
+            } catch {self.error=error.localizedDescription}
+            return
+        }
+        busy=true;error=nil;live?.pause();audio?.pause();sync()
+        defer{busy=false}
+        let notes=editedNotes, parsed=score, seconds=duration
+        do {
+            let data=try await Task.detached(priority:.userInitiated) {
+                if let parsed {return try parsed.arrangement(source:sourceData,edited:notes)}
+                return sourceData
+            }.value
+            let next=try LiveAudio(data:data,seconds:seconds)
+            next.setMask(muteMask)
+            try next.seek(target);try next.play()
+            live=next;liveNotes=notes;editedPreview=parsed?.notes != notes
+            sync()
+        } catch {self.error=error.localizedDescription}
     }
     func restoreOriginal() {
-        guard !busy, let originalOutput else { return }
+        guard !busy,let sourceData else{return}
+        live?.pause(); audio?.pause()
         do {
-            let next = try AVAudioPlayer(contentsOf: originalOutput)
-            guard next.prepareToPlay() else { throw PlaybackError(message:"Original audio preparation failed") }
-            audio?.stop()
-            if let output, output != originalOutput { try? FileManager.default.removeItem(at: output) }
-            audio = next; output = originalOutput; editedPreview = false
-            duration = next.duration; sync()
-        } catch { self.error = error.localizedDescription }
+            let next=try LiveAudio(data:sourceData,seconds:duration)
+            next.setMask(muteMask);try next.seek(position)
+            live=next;liveNotes=score?.notes ?? [];editedPreview=false;sync()
+        } catch {self.error=error.localizedDescription}
     }
     func toggle() {
-        guard let audio else { return }
-        if audio.isPlaying { audio.pause() }
-        else {
-            if audio.currentTime >= audio.duration { audio.currentTime = 0 }
-            if !audio.play() { error = "Playback failed" }
+        if let live {
+            do { if live.playing {live.pause()} else {try live.play()} }
+            catch {self.error=error.localizedDescription}
+            sync();return
+        }
+        guard let audio else{return}
+        if audio.isPlaying {audio.pause()} else {
+            if audio.currentTime>=audio.duration {audio.currentTime=0}
+            if !audio.play(){error="Playback failed"}
         }
         sync()
     }
-    func stop() { audio?.stop(); audio?.currentTime = 0; sync() }
-    func seek(_ time: Double) { audio?.currentTime = time; sync() }
-    func sync() {
-        playing = audio?.isPlaying ?? false
-        position = audio?.currentTime ?? 0
+    func stop() {
+        if let live {live.pause();try? live.seek(0)} else {audio?.stop();audio?.currentTime=0}
+        sync()
     }
+    func seek(_ time:Double) {
+        if let live {do {try live.seek(time)} catch {self.error=error.localizedDescription}}
+        else {audio?.currentTime=time}
+        sync()
+    }
+    func sync() {
+        if let live {playing=live.playing;position=live.position}
+        else {playing=audio?.isPlaying ?? false;position=audio?.currentTime ?? 0}
+    }
+
 }
 @main struct VGMStudioApp: App {
     var body: some Scene { WindowGroup { StudioView() } }
@@ -197,7 +235,7 @@ struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
     @State private var pickerStatus = "Choose a music file"
-    private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+    private let timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
     var body: some View {
         NavigationStack {
             List {
@@ -208,7 +246,7 @@ struct StudioView: View {
                     if player.busy { ProgressView("Decoding preview…") }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
-                Section(player.editedPreview ? "Edited solo preview · up to 60 seconds" : "Original playback · up to 60 seconds") {
+                Section(player.editedPreview ? "Edited arrangement playback" : "Original playback · up to 60 seconds") {
                     HStack {
                         Button { player.toggle() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
                         Spacer()
@@ -218,16 +256,16 @@ struct StudioView: View {
                         Slider(value: Binding(get: { player.position }, set: { player.seek($0) }), in: 0...player.duration).disabled(player.busy)
                         Text(String(format: "%.1f / %.1f s", player.position, player.duration)).font(.caption).monospacedDigit()
                     }
-                    if let url = player.output { ShareLink(item: url) { Label("Export preview WAV", systemImage: "square.and.arrow.up") }.disabled(player.busy) }
+                    if let url = player.output { ShareLink(item: url) { Label("Export original WAV", systemImage: "square.and.arrow.up") }.disabled(player.busy) }
                 }
                 Section("Note editor") {
                     if let score = player.score {
-                        NavigationLink("Open FM piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
+                        NavigationLink("Open arrangement & piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
                     } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }
                 Section("Emulator channels") {
-                    ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in Text("\(index + 1). \(name)") }
+                    ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in HStack { Text(name); Spacer(); Button("M") { player.mute(index) }.tint(player.muted.contains(index) ? .orange : .secondary); Button("S") { player.solo(index) }.tint(player.soloed.contains(index) ? .yellow : .secondary) }.buttonStyle(.bordered).disabled(!player.hasLive) }
                 }
             }.navigationTitle("VGM Studio")
         }.sheet(isPresented: $importing) {
