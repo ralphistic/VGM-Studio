@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 enum RollMath {
     static func transform(_ notes:[FMNote],ids:Set<Int>,dt:Int,dp:Int,resize:Int) -> [FMNote] {
