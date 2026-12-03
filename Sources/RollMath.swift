@@ -47,3 +47,10 @@ extension RollMath {
         return result
     }
 }
+
+extension RollMath {
+    static func reorder(_ order:[Int],from:Int,to:Int)->[Int] {
+        guard from != to,let a=order.firstIndex(of:from),let b=order.firstIndex(of:to) else{return order}
+        var copy=order;copy.remove(at:a);copy.insert(from,at:b);return copy
+    }
+}
