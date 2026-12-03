@@ -155,7 +155,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         }
         clamp()
     }
-    private func clamp(){ox=min(max(0,ox),max(0,contentWidth-width));oy=min(max(0,oy),max(0,contentHeight-height))}
+    private func clamp(){ox=RollMath.clampOffset(ox,extent:contentWidth,viewport:width);oy=RollMath.clampOffset(oy,extent:contentHeight,viewport:height)}
     private func rect(_ n:FMNote)->CGRect {
         let x=left+CGFloat(n.start+n.offset)/44100*sx-ox
         let w=max(2,CGFloat(n.end-n.start+n.resize)/44100*sx)
@@ -168,12 +168,8 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     }
     private func hit(_ p:CGPoint)->FMNote? {
         guard let m=model,p.x>=left,p.y>=top else{return nil}
-        let ns=m.notes.reversed()
-        if let exact=ns.first(where:{rect($0).contains(p)}) {return exact}
-        return ns.filter{rect($0).insetBy(dx:-5,dy:-3).contains(p)}.min{a,b in
-            let ar=rect(a),br=rect(b)
-            return hypot(ar.midX-p.x,ar.midY-p.y)<hypot(br.midX-p.x,br.midY-p.y)
-        }
+        guard let id=RollMath.hit(p,rects:m.notes.map{($0.id,rect($0))}) else{return nil}
+        return m.notes.first{$0.id==id}
     }
     private func drawText(_ text:String,_ p:CGPoint,_ color:UIColor = .secondaryLabel,_ size:CGFloat=10) {
         (text as NSString).draw(at:p,withAttributes:[.font:UIFont.monospacedSystemFont(ofSize:size,weight:.regular),.foregroundColor:color])
@@ -280,8 +276,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             if !scrubbing,let a=dragOrigin {
                 let dx=p.x-a.x,dy=p.y-a.y
                 if panMode == .box {
-                    let r=CGRect(x:min(a.x,p.x),y:min(a.y,p.y),width:abs(dx),height:abs(dy))
-                    let ids=Set(m.notes.filter{rect($0).intersects(r)}.map{$0.id})
+                    let ids=RollMath.box(a,p,rects:m.notes.map{($0.id,rect($0))})
                     m.select(m.multi ? m.selected.union(ids):ids)
                 } else if panMode == .move || panMode == .resize {
                     let dt=Int((Double(dx/sx)*44100).rounded())
@@ -305,7 +300,8 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         case .changed:
             sx=min(1600,max(width/CGFloat(m.seconds),pinchScale.x*g.scale))
             sy=min(m.arrangement ? 180:48,max(m.arrangement ? height/8:2,pinchScale.y*g.scale))
-            ox=pinchContent.x*sx-(p.x-left);oy=pinchContent.y*sy-(p.y-top);clamp();setNeedsDisplay()
+            ox=RollMath.anchoredOffset(point:p.x,origin:left,oldOffset:pinchContent.x*pinchScale.x-(p.x-left),oldScale:pinchScale.x,newScale:sx,extent:contentWidth,viewport:width)
+            oy=RollMath.anchoredOffset(point:p.y,origin:top,oldOffset:pinchContent.y*pinchScale.y-(p.y-top),oldScale:pinchScale.y,newScale:sy,extent:contentHeight,viewport:height);setNeedsDisplay()
         case .ended,.cancelled,.failed:pinchActive=false
         default:break
         }
