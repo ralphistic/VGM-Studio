@@ -136,3 +136,27 @@ let changedTone=psgParsed.notes.first{$0.channel==8}!
 require(changedTone.start==100 && changedTone.patch[0]==258,"PSG timing/pitch edit failed")
 require(psgParsed.notes.first{$0.channel==6}?.patch==drum.patch,"PSG edit damaged DAC")
 print("PASS: lane reordering, PCM extraction and timing edit, PSG extraction and transposition, cross-channel preservation")
+
+var instrument=FMInstrument.extract(dualScore.notes)[0]
+require(FMInstrument.extract(dualScore.notes).count==1,"Duplicate patch extraction")
+let before=instrument.patch
+instrument.set(28,3,7,5)
+require(instrument.value(28,0,7)==7 && instrument.value(28,3,7)==5,"Feedback field damaged algorithm")
+require(instrument.patch.enumerated().allSatisfy{$0.offset==28 || $0.element==before[$0.offset]},"Unrelated register modified")
+for slot in 0..<4 {instrument.set(4+slot,0,127,127)}
+let assigned=instrument.applying(to:dualScore.notes,ids:[dualScore.notes[0].id])
+require(assigned[0].patch==instrument.patch && assigned[1]==dualScore.notes[1],"Assignment damaged other voice")
+let roundtrip=try JSONDecoder().decode(FMInstrument.self,from:JSONEncoder().encode(instrument))
+require(roundtrip==instrument,"Instrument persistence round trip")
+let mutedPatch=instrument.applying(to:score.notes,ids:[n.id])
+let patchOutput=try score.arrangement(source:input,edited:mutedPatch)
+let patchParsed=try FMScore.parse(patchOutput)
+require(patchParsed.notes[0].patch==instrument.patch,"Patch not encoded in arrangement")
+let quiet=try audio(patchOutput)
+require(rms(quiet,55000,80000)<rms(original,55000,80000)*0.1,"Operator attenuation not audible")
+require(instrument.applying(to:percussionScore.notes,ids:[drum.id,tone.id])==percussionScore.notes,"Non-FM voices mutated")
+let range=RollMath.pitchRange([60,67,72])
+let step=RollMath.semitoneHeight(range,height:120)
+require(abs(RollMath.pitchY(60,range:range,height:120)-RollMath.pitchY(61,range:range,height:120)-step)<0.001,"Semitone grid geometry")
+require(RollMath.pitchDelta(-step,step:step)==1 && RollMath.pitchDelta(step,step:step)==(-1),"Vertical snap")
+print("PASS: FM extraction, bitfields, assignment, JSON, encoded patch, audible attenuation, semitone snapping")
