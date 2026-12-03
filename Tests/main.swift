@@ -106,3 +106,33 @@ require(editedVoice.start==48510 && abs(editedVoice.pitch-dualScore.notes.first{
 let dualPCM=try audio(dualOutput)
 require(rms(dualPCM,55000,75000)>20,"Multichannel arrangement silent")
 print("PASS: multichannel edit, unchanged channel and byte-identical no-edit source")
+
+require(RollMath.reorder([0,1,2,6,8],from:6,to:1)==[0,6,1,2,8],"Move lane upward")
+require(RollMath.reorder([0,1,2,6,8],from:1,to:8)==[0,2,6,8,1],"Move lane downward")
+require(RollMath.reorder([0,1],from:4,to:0)==[0,1],"Invalid lane changed order")
+var percussion=[UInt8](input.prefix(64))
+func percPut(_ p:Int,_ v:Int){for i in 0..<4{percussion[p+i]=UInt8(truncatingIfNeeded:v>>(8*i))}}
+percPut(12,3579545)
+percussion += [0x50,0x84,0x50,0x20,0x50,0x90,0x52,0x2b,128]
+percussion += [0x52,0x2a,130,0x70,0x52,0x2a,140,0x70,0x52,0x2a,120,0x70,0x52,0x2b,0]
+percussion += [0x61,0x44,0xac,0x50,0x9f,0x66]
+percPut(4,percussion.count-4);percPut(24,44103)
+let percussionData=Data(percussion), percussionScore=try FMScore.parse(percussionData)
+let drum=percussionScore.notes.first{$0.channel==6}!
+let tone=percussionScore.notes.first{$0.channel==8}!
+require(drum.start==0 && drum.end==3 && drum.patch==[0,130,1,140,2,120],"DAC clip extraction incorrect")
+require(tone.start==0 && tone.end==44103 && tone.patch==[516,0],"PSG extraction incorrect")
+let percussionMoved=RollMath.transform(percussionScore.notes,ids:[drum.id],dt:100,dp:0,resize:0)
+let percussionOutput=try percussionScore.arrangement(source:percussionData,edited:percussionMoved)
+let percussionParsed=try FMScore.parse(percussionOutput)
+let newDrum=percussionParsed.notes.first{$0.channel==6}!
+require(newDrum.start==100 && newDrum.end==103 && Array(newDrum.patch.prefix(6))==drum.patch,"DAC move failed")
+let newTone=percussionParsed.notes.first{$0.channel==8}!
+require(newTone.start==tone.start && newTone.end==tone.end && newTone.patch==tone.patch,"DAC edit damaged PSG")
+let psgMoved=RollMath.transform(percussionScore.notes,ids:[tone.id],dt:100,dp:12,resize:0)
+let psgOutput=try percussionScore.arrangement(source:percussionData,edited:psgMoved)
+let psgParsed=try FMScore.parse(psgOutput)
+let changedTone=psgParsed.notes.first{$0.channel==8}!
+require(changedTone.start==100 && changedTone.patch[0]==258,"PSG timing/pitch edit failed")
+require(psgParsed.notes.first{$0.channel==6}?.patch==drum.patch,"PSG edit damaged DAC")
+print("PASS: lane reordering, PCM extraction and timing edit, PSG extraction and transposition, cross-channel preservation")
