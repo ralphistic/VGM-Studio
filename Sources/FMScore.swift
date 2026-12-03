@@ -16,6 +16,7 @@ struct FMScore {
     let notes: [FMNote]
     let clock: Int
     let duration: Int
+    var psgClock: Int = 3579545
     static func parse(_ data: Data) throws -> FMScore {
         let b = [UInt8](data)
         func fail(_ s: String) -> PlaybackError { PlaybackError(message: s) }
@@ -37,18 +38,55 @@ struct FMScore {
             }
         }
         var nextID = 0
+        let psgClock = u32(12) & 0x3fffffff
+        var psgLatch=0, periods=[0,0,0,0], volumes=[15,15,15,15]
+        var pcmStart:Int?, pcmWrites=[Int](), pcmBank=[UInt8](), pcmPosition=0
+        func dac(_ value:Int) {
+            if let start=pcmStart {pcmWrites += [t-start,value]}
+        }
+        func closePCM() {
+            if let start=pcmStart,t>start,!pcmWrites.isEmpty {
+                notes.append(FMNote(id:nextID,channel:6,start:start,end:t,pitch:60,patch:pcmWrites));nextID+=1
+            }
+            pcmStart=nil;pcmWrites=[]
+        }
+        func psg(_ value:Int) {
+            if value&128 != 0 {psgLatch=(value>>4)&7}
+            let c=psgLatch/2
+            let oldPeriod=periods[c],oldVolume=volumes[c]
+            if psgLatch&1 != 0 {volumes[c]=value&15}
+            else if c==3 {periods[c]=value&7}
+            else if value&128 != 0 {periods[c]=(periods[c]&0x3f0)|(value&15)}
+            else {periods[c]=(periods[c]&15)|((value&63)<<4)}
+            if periods[c] != oldPeriod || volumes[c] != oldVolume {
+                // Period changes are treated as new editable note segments; envelope steps retain their volume.
+                finish(8+c)
+                if volumes[c]<15 && (c==3 || periods[c]>0) {
+                    let pitch=c==3 ? 60 : 69+12*log2(Double(max(1,psgClock))/(32*Double(periods[c])*440))
+                    active[8+c]=FMNote(id:nextID,channel:8+c,start:t,end:t,pitch:pitch,patch:[periods[c],volumes[c]]);nextID+=1
+                }
+            }
+        }
+        func finishAll()->FMScore {
+            for c in 0..<12 {finish(c)}
+            closePCM()
+            return FMScore(notes:notes.sorted{$0.start == $1.start ? $0.id<$1.id:$0.start<$1.start},clock:clock,duration:t,psgClock:max(1,psgClock))
+        }
         while p < end && t < 44100*60 {
             let op = try take()
             switch op {
             case 0x66:
-                for c in 0..<6 { finish(c) }
-                return FMScore(notes:notes.sorted{$0.start < $1.start},clock:clock,duration:t)
+                return finishAll()
             case 0x52,0x53:
                 let port = op-0x52, r = try take(), x = try take()
                 regs[port][r] = x
                 if (0xa4...0xa6).contains(r) { high = x & 63 }
                 if (0xa0...0xa2).contains(r) { freq[port*3+r-0xa0] = (high << 8)|x }
-                if port == 0 && r == 0x2b && x & 128 != 0 { finish(5) }
+                if port==0 && r==0x2b {
+                    if x&128 != 0 {finish(5);if pcmStart==nil {pcmStart=t}}
+                    else {closePCM()}
+                }
+                if port==0 && r==0x2a {dac(x)}
                 if port == 0 && r == 0x28 {
                     let raw = x & 7
                     if raw == 3 || raw == 7 { continue }
@@ -66,25 +104,29 @@ struct FMScore {
                     active[c] = FMNote(id:nextID,channel:c,start:t,end:t,pitch:69+12*log2(hz/440),patch:patch)
                     nextID += 1
                 }
-            case 0x50,0x4f: _ = try take()
+            case 0x50: psg(try take())
+            case 0x4f: _ = try take()
             case 0x61: let lo = try take(); t += lo | (try take()<<8)
             case 0x62: t += 735
             case 0x63: t += 882
             case 0x70...0x7f: t += op-0x6f
-            case 0x80...0x8f: t += op&15
-            case 0xe0: for _ in 0..<4 { _ = try take() }
+            case 0x80...0x8f:
+                if pcmPosition<pcmBank.count {dac(Int(pcmBank[pcmPosition]));pcmPosition+=1}
+                t += op&15
+            case 0xe0:
+                guard p+4<=end else {throw fail("Truncated PCM seek")}
+                pcmPosition=u32(p);p+=4
             case 0x67:
                 guard try take() == 0x66 else { throw fail("Invalid data block") }
-                _ = try take()
+                let type = try take()
                 guard p+4 <= end else { throw fail("Truncated block") }
                 let n = u32(p); p += 4
-                guard n <= end-p else { throw fail("Truncated block") }; p += n
+                guard n <= end-p else { throw fail("Truncated block") }; if type==0 {pcmBank.append(contentsOf:b[p..<p+n])};p += n
             default: throw fail(String(format:"Unsupported editor command %02X",op))
             }
         }
         t = min(t,44100*60)
-        for c in 0..<6 { finish(c) }
-        return FMScore(notes:notes.sorted{$0.start < $1.start},clock:clock,duration:t)
+        return finishAll()
     }
     func audition(channel: Int, edited: [FMNote]) throws -> Data {
         // Rebuild a single FM voice as a standard VGM and use the same GME core.
@@ -135,7 +177,7 @@ extension FMScore {
     // Preserve original commands for every unedited channel, including PSG and DAC.
     // Replace only FM channel-local commands for channels whose notes changed.
     func arrangement(source: Data, edited: [FMNote]) throws -> Data {
-        let changed = Set((0..<6).filter { c in
+        let changed = Set((0..<12).filter { c in
             notes.filter{$0.channel == c} != edited.filter{$0.channel == c}
         })
         if changed.isEmpty { return source }
@@ -147,7 +189,7 @@ extension FMScore {
         guard p>=64,p<end,end<=b.count else { throw PlaybackError(message:"Invalid VGM bounds") }
         var out=Array(b.prefix(p))
         var replacements=[(Int,[UInt8])]()
-        for c in changed.sorted() {
+        for c in changed.sorted() where c<6 {
             let a=[UInt8](try audition(channel:c,edited:edited))
             var i=64,t=0
             let bank=c/3, ch=c%3, key=(bank*4)+ch
@@ -161,9 +203,44 @@ extension FMScore {
                 else { replacements.append((t,[UInt8(0x52+bank),reg+UInt8(ch),value])) }
             }
         }
+        if changed.contains(6) {
+            let clips=edited.filter{$0.channel==6}.sorted{$0.start+$0.offset<$1.start+$1.offset}
+            for (i,n) in clips.enumerated() {
+                let start=max(0,n.start+n.offset)
+                let natural=max(1,n.end-n.start+n.resize)
+                let end=min(2646000,min(start+natural,i+1<clips.count ? clips[i+1].start+clips[i+1].offset:2646000))
+                guard end>start else {continue}
+                replacements.append((start,[0x52,0x2b,128]))
+                let ratio=Double(natural)/Double(max(1,n.end-n.start))
+                for j in stride(from:0,to:n.patch.count-1,by:2) {
+                    let t=start+Int(Double(n.patch[j])*ratio)
+                    if t<end {replacements.append((t,[0x52,0x2a,UInt8(n.patch[j+1])]))}
+                }
+                replacements.append((end,[0x52,0x2a,128,0x52,0x2b,0]))
+            }
+        }
+        for c in changed.sorted() where c>=8 {
+            let ch=c-8
+            let ns=edited.filter{$0.channel==c}.sorted{$0.start+$0.offset<$1.start+$1.offset}
+            for (i,n) in ns.enumerated() {
+                let start=max(0,n.start+n.offset)
+                let end=min(2646000,min(max(start+1,n.end+n.offset+n.resize),i+1<ns.count ? ns[i+1].start+ns[i+1].offset:2646000))
+                guard end>start,n.patch.count>=2 else{continue}
+                let period=ch==3 ? n.patch[0]:min(1023,max(1,Int((Double(n.patch[0])*pow(2,-Double(n.shift)/12)).rounded())))
+                let latch=0x80|(ch<<5)
+                var cmd:[UInt8]=[0x50,UInt8(latch|(period&15))]
+                if ch<3 {cmd += [0x50,UInt8(period>>4)]}
+                cmd += [0x50,UInt8(latch|16|n.patch[1])]
+                replacements.append((start,cmd))
+                replacements.append((end,[0x50,UInt8(latch|31)]))
+            }
+        }
         // Swift sort is stable; preserve each chip register write's original order.
         replacements.sort{$0.0<$1.0}
         var time=0, written=0, k=0, latch:UInt8=0
+        var psgLatch:UInt8=0
+        var originalPeriods=[0,0,0,0]
+        var originalVolumes=[15,15,15,15]
         func wait(_ tick:Int) {
             while written<tick {let n=min(65535,tick-written);out += [0x61,UInt8(n&255),UInt8(n>>8)];written+=n}
         }
@@ -186,8 +263,24 @@ extension FMScore {
             case 0x62:time+=735
             case 0x63:time+=882
             case 0x70...0x7f:time+=Int(op&15)+1
-            case 0x80...0x8f:flush(time);out.append(0x80);time+=Int(op&15)
-            case 0x50,0x4f:let x=try take(1);flush(time);out += [op]+x
+            case 0x80...0x8f:flush(time);if !changed.contains(6){out.append(0x80)};time+=Int(op&15)
+            case 0x50:
+                let x=try take(1)[0];flush(time)
+                if x&128 != 0 {psgLatch=(x>>4)&7}
+                let c=Int(psgLatch/2),base=0x80|Int(psgLatch)<<4
+                if psgLatch&1 != 0 {originalVolumes[c]=Int(x&15)}
+                else if c==3 {originalPeriods[c]=Int(x&7)}
+                else if x&128 != 0 {originalPeriods[c]=(originalPeriods[c]&0x3f0)|Int(x&15)}
+                else {originalPeriods[c]=(originalPeriods[c]&15)|(Int(x&63)<<4)}
+                if !changed.contains(8+c) {
+                    // Reassert latch after injected PSG writes, preserving unrelated channel state.
+                    if x&128 != 0 {out += [0x50,x]}
+                    else {
+                        let low=psgLatch&1 != 0 ? originalVolumes[c]:originalPeriods[c]&15
+                        out += [0x50,UInt8(base|low),0x50,x]
+                    }
+                }
+            case 0x4f:let x=try take(1);flush(time);out += [op]+x
             case 0xe0:let x=try take(4);flush(time);out += [op]+x
             case 0x67:
                 let h=try take(6);guard h[0]==0x66 else {throw PlaybackError(message:"Invalid block")}
@@ -195,6 +288,7 @@ extension FMScore {
             case 0x52,0x53:
                 let x=try take(2), r=Int(x[0]), port=Int(op-0x52), c=port*3+(r&3)
                 flush(time)
+                if port==0 && (r==0x2a || r==0x2b) && changed.contains(6) {continue}
                 if (0xa4...0xa6).contains(r) { latch=x[1] }
                 if port==0 && r==0x28 {
                     let raw=Int(x[1]&7)
