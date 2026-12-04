@@ -12,6 +12,7 @@ struct PianoRoll: View {
     @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
     @State private var share: StudioShare?
     @State private var showBRR = false
+    @State private var showSoundFont = false
     @State private var focus: Int? = nil
     @State private var arrangement = true
     @State private var multi = false
@@ -121,17 +122,32 @@ struct PianoRoll: View {
                         }.disabled(selected.isEmpty)
                         Button("Clear all SNES swaps", role: .destructive) { player.stop(); player.brrGroups = [] }
                     }
+                    Button("Assign SoundFont preset") { showSoundFont = true }
+                        .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
+                    if !player.soundFont.groups.isEmpty {
+                        Button("Clear SoundFont on selected notes") {
+                            player.stop()
+                            player.soundFont = player.soundFont.keeping(player.soundFont.ids.subtracting(selected))
+                        }.disabled(selected.isDisjoint(with: player.soundFont.ids))
+                        Button("Clear all SoundFont swaps", role: .destructive) {
+                            player.stop(); player.soundFont = SoundFontArrangement()
+                        }
+                    }
                     Button("Preview SNES instrument swap") { showBRR = true }
                         .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
                     if let url=player.output {ShareLink(item:url){Text("Export original WAV")}}
                 }.disabled(player.busy)
             }.buttonStyle(.bordered).font(.caption)
+            if !player.soundFont.groups.isEmpty {
+                Text("SoundFont notes: \(player.soundFont.ids.count)").font(.caption).accessibilityIdentifier("sf2.assignments")
+            }
             if player.busy {ProgressView(player.importStatus).font(.caption)}
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
             Text(arrangement ? "Tap lane name for height; drag to reorder. PSG M/S is grouped." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
         }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
+        .sheet(isPresented: $showSoundFont) { SoundFontSwapView(player: player, ids: selected) }
         .sheet(isPresented: $showBRR) { BRRReplacementView(player: player, ids: selected) }
         .sheet(isPresented:$showInstruments) {
             FMInstrumentEditor(extracted:FMInstrument.extract(score.notes),initial:player.editedNotes.first{selected.contains($0.id) && (0..<6).contains($0.channel)}.map{FMInstrument(name:"Selected patch",patch:$0.patch)},saved:$savedInstruments,apply:{ instrument in

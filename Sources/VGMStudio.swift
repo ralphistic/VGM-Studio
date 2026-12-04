@@ -38,6 +38,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var spcShifts: [Int:Int] = [:]
     @Published var spcTiming: [Int:SPCTimingEdit] = [:]
     @Published var brrGroups: [StudioBRRAssignment] = []
+    @Published var soundFont = SoundFontArrangement()
     @Published var fmGroups: [StudioFMGroup] = []
     @Published var revision = 0
     @Published var editorMessage: String?
@@ -56,7 +57,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     var hasLive: Bool { live != nil }
     private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
     var hasArrangementEdits: Bool {
-        if let score { return score.notes != editedNotes || !brrGroups.isEmpty }
+        if let score { return score.notes != editedNotes || !brrGroups.isEmpty || !soundFont.groups.isEmpty }
         return !spcShifts.isEmpty || !spcTiming.isEmpty || !fmGroups.isEmpty
     }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
@@ -116,6 +117,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 spcShifts=restored?.spcPitch ?? [:]
                 spcTiming=restored?.spcTiming ?? [:]
                 brrGroups=restored?.resolvedBRR ?? []; fmGroups=restored?.resolvedFM ?? []
+                soundFont=restored?.soundFont ?? SoundFontArrangement()
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
                 projectTitle = imported.title
@@ -183,6 +185,40 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             return ids.isEmpty ? nil : StudioBRRAssignment(ids: ids, instrument: $0.instrument)
         }
     }
+    private var activeSoundFont: SoundFontArrangement { soundFont.keeping(availableFMIDs) }
+
+    func applySoundFont(_ entry: SavedSoundFontPreset, selected: Set<Int>) async throws {
+        let available = availableFMIDs, chosen = selected.intersection(available)
+        guard !busy, !chosen.isEmpty else { throw PlaybackError(message: "Select Genesis FM notes first") }
+        busy = true; importStatus = "Loading SoundFont preset…"
+        defer { busy = false }
+        let current = activeSoundFont
+        let bank: EmbeddedSoundFontBank
+        if let stored = current.banks.first(where: { $0.id == entry.bankID }) { bank = stored }
+        else {
+            bank = try await Task.detached(priority: .userInitiated) {
+                let file = try ImportedSoundFont.file(entry.bankID)
+                let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+                return EmbeddedSoundFontBank(id: entry.bankID, bytes: bytes)
+            }.value
+        }
+        let updated = current.applying(entry, ids: chosen, bank: bank)
+        let retainedBRR = StudioBRRAssignment.removing(chosen, from: activeBRRGroups)
+        let brIDs = retainedBRR.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+        guard updated.validated(available: available, excluding: brIDs) else {
+            throw PlaybackError(message: "Use up to 48 SoundFont notes, 16 presets, and 48 MB of banks per project")
+        }
+        stop()
+        soundFont = updated
+        brrGroups = retainedBRR
+    }
+
+    func applyBRRGroups(_ groups: [StudioBRRAssignment]) {
+        let replaced = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+        soundFont = activeSoundFont.keeping(availableFMIDs.subtracting(replaced))
+        brrGroups = groups
+    }
+
     func proposedBRRGroups(instrument: BRRInstrument, selected: Set<Int>) throws -> [StudioBRRAssignment] {
         let available = availableFMIDs
         let chosen = selected.intersection(available)
@@ -192,24 +228,23 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         else { throw PlaybackError(message: "Use up to 32 swap groups and 512 swapped Genesis notes") }
         return groups
     }
-    func exportBRRReplacement(groups: [StudioBRRAssignment], allowSilent: Bool = false) async throws -> StudioShare {
+    func exportBRRReplacement(groups: [StudioBRRAssignment], includeSoundFontOnly: Bool = false) async throws -> StudioShare {
         guard let sourceData, let score else { throw PlaybackError(message: "Open a Genesis arrangement first") }
-        let notes = editedNotes, mask = muteMask
-        let available = availableFMIDs
-        guard let chosen = StudioBRRAssignment.checkedIDs(groups, available: available), !chosen.isEmpty
-        else { throw PlaybackError(message: "Select Genesis FM notes first") }
+        let notes = editedNotes, mask = muteMask, available = availableFMIDs
+        guard let chosen = StudioBRRAssignment.checkedIDs(groups, available: available) else {
+            throw PlaybackError(message: "Select Genesis FM notes first")
+        }
+        let sf = activeSoundFont.keeping(available.subtracting(chosen))
+        guard !chosen.isEmpty || (includeSoundFontOnly && !sf.groups.isEmpty) else {
+            throw PlaybackError(message: "Select Genesis FM notes first")
+        }
         let url = try await Task.detached(priority: .userInitiated) {
-            let clips = try BRRMixClip.replacements(groups, notes: notes, muteMask: mask)
-            guard allowSilent || !clips.isEmpty else { throw PlaybackError(message: "Selected swaps are muted or have no audible duration") }
-            let remaining = notes.filter { !chosen.contains($0.id) }
-            let data = try score.arrangement(source: sourceData, edited: remaining)
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            let out = folder.appendingPathComponent("Genesis - SNES Instrument Preview.wav")
+            let out = folder.appendingPathComponent("Genesis - Instrument Preview.wav")
             do {
-                let length = max(StudioTimeline.editedLength(original: score.duration, notes: notes),
-                                 clips.map { $0.start + $0.frames }.max() ?? 0)
-                _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
+                try GenesisInstrumentMix.render(source: sourceData, score: score, notes: notes, muteMask: mask,
+                                                brr: groups, soundFont: sf, to: out)
                 return out
             } catch { try? FileManager.default.removeItem(at: folder); throw error }
         }.value
@@ -219,7 +254,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
         let settings = layout, muted = self.muted.sorted(), soloed = self.soloed.sorted()
-        let groups = activeBRRGroups
+        let groups = activeBRRGroups, sf = activeSoundFont
         busy = true; error = nil
         importStatus = project ? "Saving project…" : "Rendering edited WAV…"
         defer { busy = false }
@@ -233,16 +268,13 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
                     if project {
                         let out = folder.appendingPathComponent(name + ".vgmstudio")
-                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrGroups: groups).encode().write(to: out, options: .atomic)
+                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrGroups: groups,
+                                          soundFont: sf.groups.isEmpty ? nil : sf).encode().write(to: out, options: .atomic)
                         return out
                     }
                     let out = folder.appendingPathComponent(name + " - Edited.wav")
-                    let replaced = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
-                    let clips = try BRRMixClip.replacements(groups, notes: notes, muteMask: mask)
-                    let data = try score.arrangement(source: sourceData, edited: notes.filter { !replaced.contains($0.id) })
-                    let length = max(StudioTimeline.editedLength(original: score.duration, notes: notes),
-                                 clips.map { $0.start + $0.frames }.max() ?? 0)
-                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
+                    try GenesisInstrumentMix.render(source: sourceData, score: score, notes: notes, muteMask: mask,
+                                                    brr: groups, soundFont: sf, to: out)
                     return out
                 } catch {
                     try? FileManager.default.removeItem(at: folder)
@@ -259,12 +291,12 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy, let sourceData else { return }
         let target=time ?? position
         let groups = activeBRRGroups
-        if !groups.isEmpty {
+        if !groups.isEmpty || !activeSoundFont.groups.isEmpty {
             live?.pause(); audio?.pause()
             busy=true; error=nil; importStatus="Preparing instrument swap…"
             defer { busy=false }
             do {
-                let rendered=try await exportBRRReplacement(groups: groups, allowSilent: true)
+                let rendered=try await exportBRRReplacement(groups: groups, includeSoundFontOnly: true)
                 let next=try AVAudioPlayer(contentsOf: rendered.url)
                 next.currentTime=min(next.duration,max(0,target))
                 guard next.prepareToPlay(), next.play() else { throw PlaybackError(message: "Unable to play the instrument swap") }

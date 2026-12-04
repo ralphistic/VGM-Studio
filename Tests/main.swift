@@ -713,3 +713,51 @@ var corruptChunk = sf2Directory
 corruptChunk.replaceSubrange(16..<20, with: [255, 255, 255, 255])
 require((try? SoundFontBank.presets(in: corruptChunk)) == nil, "Out-of-bounds SoundFont chunk was accepted")
 print("PASS: bounded SoundFont preset directory, duplicate priority, and stable renameable preset reference")
+
+let nativeBankURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let nativeBankBytes = try Data(contentsOf: nativeBankURL)
+let nativePresets = try SoundFontBank.presets(in: nativeBankBytes)
+let embeddedBank = EmbeddedSoundFontBank(id: UUID(), bytes: nativeBankBytes)
+let lowPreset = SavedSoundFontPreset(bankID: embeddedBank.id, preset: nativePresets[0], name: "Low saved")
+let highPreset = SavedSoundFontPreset(bankID: embeddedBank.id, preset: nativePresets[1], name: "High saved")
+let firstFM = dualScore.notes.first!, secondFM = dualScore.notes.last!
+let sfLow = SoundFontArrangement().applying(lowPreset, ids: [firstFM.id], bank: embeddedBank)
+let sfHigh = SoundFontArrangement().applying(highPreset, ids: [firstFM.id], bank: embeddedBank)
+let sfBoth = sfLow.applying(highPreset, ids: [secondFM.id], bank: embeddedBank)
+require(sfBoth.banks == [embeddedBank] && sfBoth.ids.count == 2, "Portable mix duplicated its SoundFont bank")
+require(sfBoth.keeping([secondFM.id]).groups.first?.preset == highPreset, "SoundFont removal altered other notes")
+require(sfBoth.keeping([]).banks.isEmpty, "Unused embedded SoundFont bank not removed")
+let genesisProjectWithSoundFont = StudioProject(title: "Portable SF2", source: dualSource, notes: dualScore.notes,
+                                                soundFont: sfLow)
+let (sfReopened, sfSourceScore) = try StudioProject.open(genesisProjectWithSoundFont.encode())
+require(sfReopened.version == 2 && sfReopened.soundFont == sfLow && sfReopened.source == dualSource,
+        "Portable Genesis project lost its named SoundFont or raw bank")
+require(rejectsProject(StudioProject(title: "Conflicting", source: dualSource, notes: dualScore.notes,
+                                    brrAssignment: storedSwap, soundFont: sfLow)), "Same note accepted two conflicting swaps")
+var missingBank = sfLow; missingBank.banks = []
+require(rejectsProject(StudioProject(title: "Missing", source: dualSource, notes: dualScore.notes,
+                                    soundFont: missingBank)), "Project accepted an unavailable SoundFont bank")
+let sfDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+try FileManager.default.createDirectory(at: sfDirectory, withIntermediateDirectories: false)
+func sfWAV(_ name: String, _ assignments: SoundFontArrangement,
+           _ brr: [StudioBRRAssignment] = [], _ mask: Int32 = 0) throws -> [Int16] {
+    let out = sfDirectory.appendingPathComponent(name + ".wav")
+    try GenesisInstrumentMix.render(source: sfReopened.source, score: sfSourceScore, notes: sfReopened.notes,
+                                    muteMask: mask, brr: brr, soundFont: assignments, to: out)
+    return wavePCM([UInt8](try Data(contentsOf: out)))
+}
+let otherMuted = Int32(1 << secondFM.channel)
+let sfBefore = try sfWAV("before", sfLow, [], otherMuted)
+let sfAfter = try sfWAV("reopened", sfReopened.soundFont!, [], otherMuted)
+let sfOctave = try sfWAV("octave", sfHigh, [], otherMuted)
+let firstFrame = firstFM.start + 1500, lastFrame = firstFM.start + 9000
+let lowPitch = hz(sfAfter, start: firstFrame, end: lastFrame)
+let highPitch = hz(sfOctave, start: firstFrame, end: lastFrame)
+require(sfBefore == sfAfter && rms(sfAfter, firstFrame, lastFrame) > 100, "SF2 WAV changed or went silent on project reopen")
+require(lowPitch > 0 && abs(highPitch / lowPitch - 2) < 0.15, "Assigned presets sound alike in the rendered arrangement")
+let untouchedBRR = StudioBRRAssignment(ids: [secondFM.id], instrument: reusable)
+let twoTypes = try sfWAV("mixed", sfLow, [untouchedBRR])
+require(twoTypes != sfAfter && rms(twoTypes, firstFrame, lastFrame) > 100,
+        "SoundFont and BRR did not coexist audibly in the arrangement")
+try FileManager.default.removeItem(at: sfDirectory)
+print("PASS: named SoundFont replaces Genesis notes, banks deduplicate, reopening preserves audible WAV, and BRR coexists")

@@ -45,7 +45,7 @@ struct BRRReplacementView: View {
                         Button("Apply to arrangement") {
                             guard let instrument else { return }
                             do {
-                                player.brrGroups = try player.proposedBRRGroups(instrument: instrument, selected: ids)
+                                player.applyBRRGroups(try player.proposedBRRGroups(instrument: instrument, selected: ids))
                                 audio?.stop()
                                 dismiss()
                             } catch { self.error = error.localizedDescription }

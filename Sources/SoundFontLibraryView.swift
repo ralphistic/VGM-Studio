@@ -106,6 +106,7 @@ struct SoundFontLibraryView: View {
             NavigationStack {
                 Form {
                     TextField("Preset name", text: $alias).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never).accessibilityIdentifier("sf2.name")
                     Button("Audition") { Task { await play(entry) } }.disabled(busy)
                     if let problem { Text(problem).foregroundStyle(.red) }
                 }
@@ -114,12 +115,31 @@ struct SoundFontLibraryView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = nil } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Save") { store(entry) }.disabled(alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                            .accessibilityIdentifier("sf2.save")
                     }
                 }
             }.interactiveDismissDisabled(busy)
         }
         .onDisappear { audio?.stop(); audio = nil }
+        #if DEBUG
+        .task { await importSoundFontSmokeFixture() }
+        #endif
     }
+
+    #if DEBUG
+    @MainActor private func importSoundFontSmokeFixture() async {
+        guard let raw = ProcessInfo.processInfo.environment["VGM_STUDIO_SF2_UI_FIXTURE"],
+              raw.count <= 50_000, let data = Data(base64Encoded: raw) else { return }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("Simulator SoundFont.sf2")
+            try data.write(to: url)
+            await add(url)
+        } catch { problem = error.localizedDescription }
+    }
+    #endif
 
     private func beginName(_ entry: SavedSoundFontPreset) {
         problem = nil

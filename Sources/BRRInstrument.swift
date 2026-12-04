@@ -109,6 +109,7 @@ struct BRRMixClip: Sendable {
     let start: Int
     let frames: Int
     let pcm: [Int16]
+    var sampleRate: Int = 32_000
 
     static func replacements(_ groups: [StudioBRRAssignment], notes: [FMNote], muteMask: Int32) throws -> [Self] {
         var releaseByNote: [Int:Int] = [:]
@@ -161,7 +162,7 @@ struct BRRMixClip: Sendable {
             let lower = max(first, clip.start), upper = min(first + count, clip.start + clip.frames)
             guard upper > lower else { continue }
             for frame in lower..<upper {
-                let local = frame - clip.start, scaled = local * 32000
+                let local = frame - clip.start, scaled = local * clip.sampleRate
                 let a = min(clip.pcm.count / 2 - 1, scaled / 44100)
                 let b = min(clip.pcm.count / 2 - 1, a + 1)
                 let fraction = Double(scaled % 44100) / 44100

@@ -107,6 +107,7 @@ struct StudioProject: Codable, Equatable {
     var fmAssignment: StudioFMAssignment?
     var fmGroups: [StudioFMGroup]?
     var brrGroups: [StudioBRRAssignment]?
+    var soundFont: SoundFontArrangement?
 
     var resolvedFM: [StudioFMGroup] {
         fmGroups ?? fmAssignment.map { [StudioFMGroup(ids: [$0.id], instrument: $0.instrument, root: $0.root)] } ?? []
@@ -117,11 +118,11 @@ struct StudioProject: Codable, Equatable {
 
     init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil, spcPitch: [Int:Int]? = nil,
          brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil, spcTiming: [Int:SPCTimingEdit]? = nil,
-         fmGroups: [StudioFMGroup]? = nil, brrGroups: [StudioBRRAssignment]? = nil) {
-        self.version = 1; self.title = title; self.source = source; self.notes = notes
+         fmGroups: [StudioFMGroup]? = nil, brrGroups: [StudioBRRAssignment]? = nil, soundFont: SoundFontArrangement? = nil) {
+        self.version = soundFont?.groups.isEmpty == false ? 2 : 1; self.title = title; self.source = source; self.notes = notes
         self.layout = layout; self.muted = muted; self.soloed = soloed; self.spcPitch = spcPitch
         self.brrAssignment = brrAssignment; self.fmAssignment = fmAssignment; self.spcTiming = spcTiming
-        self.fmGroups = fmGroups; self.brrGroups = brrGroups
+        self.fmGroups = fmGroups; self.brrGroups = brrGroups; self.soundFont = soundFont
     }
 
     func encode() throws -> Data {
@@ -139,14 +140,14 @@ struct StudioProject: Codable, Equatable {
     static func openAny(_ data: Data) throws -> (StudioProject, FMScore?) {
         guard data.count <= fileLimit else { throw PlaybackError(message: "Project exceeds 128 MB") }
         let p = try JSONDecoder().decode(Self.self, from: data)
-        guard p.version == 1 else { throw PlaybackError(message: "This project was saved by an unsupported version of VGM Studio") }
+        guard p.version == (p.soundFont?.groups.isEmpty == false ? 2 : 1) else { throw PlaybackError(message: "This project was saved by an unsupported version of VGM Studio") }
         guard !p.source.isEmpty, p.source.count <= sourceLimit else { throw PlaybackError(message: "Invalid project source") }
         guard p.layout?.valid != false, (p.muted ?? []).allSatisfy({ (0..<31).contains($0) }),
               (p.soloed?.count ?? 0) <= 1, (p.soloed ?? []).allSatisfy({ (0..<31).contains($0) })
         else { throw PlaybackError(message: "Project contains invalid lane or mix settings") }
         if let shifts = p.spcPitch {
             guard p.source.count >= 0x10180, p.source.starts(with: SPCAnalysis.signature), p.notes.isEmpty,
-                  p.brrAssignment == nil, p.brrGroups == nil, p.fmAssignment?.valid != false,
+                  p.brrAssignment == nil, p.brrGroups == nil, p.soundFont == nil, p.fmAssignment?.valid != false,
                   let fmIDs = StudioFMGroup.checkedIDs(p.resolvedFM),
                   fmIDs.isDisjoint(with: Set((p.spcTiming ?? [:]).keys)),
                   (p.spcTiming?.count ?? 0) <= SPCTimingEdit.maxEdits,
@@ -174,8 +175,10 @@ struct StudioProject: Codable, Equatable {
                     : n.patch == original.patch
             else { throw PlaybackError(message: "Project contains invalid note edits") }
         }
+        let available = Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id))
         guard p.fmAssignment == nil, p.fmGroups == nil, p.spcTiming == nil,
-              StudioBRRAssignment.checkedIDs(p.resolvedBRR, available: Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id))) != nil
+              let brrIDs = StudioBRRAssignment.checkedIDs(p.resolvedBRR, available: available),
+              p.soundFont?.validated(available: available, excluding: brrIDs) != false
         else { throw PlaybackError(message: "Invalid cross-console assignment") }
         return (p, score)
     }
