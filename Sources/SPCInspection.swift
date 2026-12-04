@@ -73,8 +73,8 @@ struct SPCInspection: View {
                 Button("Later") { retime(note, move: 800) }.accessibilityLabel("Move 25 milliseconds later")
                 Spacer()
                 Button("Trim") { retime(note, resize: -800) }.accessibilityLabel("Shorten by 25 milliseconds")
-                Button("Restore") { retime(note, resize: 800) }.disabled((timing[note.id]?.trim ?? 0) == 0)
-                    .accessibilityLabel("Restore 25 milliseconds of the original note")
+                Button("Lengthen") { retime(note, resize: 800) }
+                    .accessibilityLabel("Lengthen by 25 milliseconds")
             }.buttonStyle(.borderless).disabled(rendering)
             if timing[note.id] != nil {
                 Button("Reset timing") {
@@ -113,7 +113,7 @@ struct SPCInspection: View {
                 Section("DSP trace") {
                     Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
                     if result.truncated { Text("Event limit reached; some events are not shown.") }
-                    Text("Tap to select. Drag the selected note to move it, or trim it below. Pitches are relative to each sample.").font(.caption).foregroundStyle(.secondary)
+                    Text("Tap to select. Drag to move, or use the length controls below. Only looping samples can sustain past their original ending.").font(.caption).foregroundStyle(.secondary)
                     Picker("Voice", selection: $selectedVoice) {
                         ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
                     }
@@ -122,7 +122,7 @@ struct SPCInspection: View {
                     else { voiceRoll(notes, seconds: result.seconds) }
                     if let selected, selected.voice == selectedVoice {
                         HStack {
-                            Text(String(format: "%.2fs · %+d st", Double(selected.start) / SPCAnalysis.clockRate, shifts[selected.id] ?? 0)).monospacedDigit()
+                            Text(String(format: "Pitch %+d st", shifts[selected.id] ?? 0)).monospacedDigit()
                             Spacer()
                             Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
                             Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")

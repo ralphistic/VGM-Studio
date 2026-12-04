@@ -49,7 +49,8 @@ struct SPCAnalysis: Sendable {
         return SPCAnalysis(notes: notes, samples: samples, seconds: Double(frames)/32000, truncated: decoder.truncated)
     }
 
-    static func render(_ data: Data, seconds: Double, shifts: [Int:Int], muteMask: UInt8 = 0, replace: Set<Int> = []) throws -> [Int16] {
+    static func render(_ data: Data, seconds: Double, shifts: [Int:Int], muteMask: UInt8 = 0, replace: Set<Int> = [],
+                       hold: SPCVoiceNote? = nil, silenceHold: Bool = false) throws -> [Int16] {
         guard data.count >= 0x10180, data.starts(with: signature), seconds.isFinite, seconds > 0,
               Set(shifts.keys).union(replace).count <= 100_000,
               replace.allSatisfy({ (0..<100_000).contains($0) }),
@@ -63,8 +64,13 @@ struct SPCAnalysis: Sendable {
         let status = data.withUnsafeBytes { input in
             edits.withUnsafeBufferPointer { changes in
                 samples.withUnsafeMutableBufferPointer { output in
-                    studio_spc_render(input.baseAddress, Int32(clamping: input.count), frames, changes.baseAddress,
-                                      Int32(clamping: changes.count), muteMask, output.baseAddress)
+                    if let hold {
+                        return studio_spc_render_hold(input.baseAddress, Int32(clamping: input.count), frames, changes.baseAddress,
+                                                      Int32(clamping: changes.count), muteMask, Int32(clamping: hold.id),
+                                                      hold.end, silenceHold ? 1 : 0, output.baseAddress)
+                    }
+                    return studio_spc_render(input.baseAddress, Int32(clamping: input.count), frames, changes.baseAddress,
+                                             Int32(clamping: changes.count), muteMask, output.baseAddress)
                 }
             }
         }

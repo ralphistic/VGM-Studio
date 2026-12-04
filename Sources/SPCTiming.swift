@@ -5,11 +5,12 @@ struct SPCTimingEdit: Codable, Equatable, Sendable {
     static let rate = 32_000
     static let maxFrames = rate * 60
     static let maxEdits = 8
+    static let maxHold = rate / 2
     var offset = 0
     var trim = 0
     var isIdentity: Bool { offset == 0 && trim == 0 }
     var valid: Bool {
-        (-Self.maxFrames...Self.maxFrames).contains(offset) && (-Self.maxFrames...0).contains(trim)
+        (-Self.maxFrames...Self.maxFrames).contains(offset) && (-Self.maxFrames...Self.maxHold).contains(trim)
     }
     static func original(_ note: SPCVoiceNote, frames: Int) -> Range<Int> {
         let start = min(max(0,frames-1), Int(note.start / 32))
@@ -18,14 +19,15 @@ struct SPCTimingEdit: Codable, Equatable, Sendable {
     }
     func bounds(_ note: SPCVoiceNote, frames: Int) -> Range<Int> {
         let original = Self.original(note, frames: frames)
-        let length = max(1, original.count + trim)
+        let length = max(1, min(frames-original.lowerBound, original.count + trim))
         let start = min(max(0, frames - length), max(0, original.lowerBound + offset))
         return start ..< (start + length)
     }
-    /// Trim is constrained to the original capture, and the move stays inside the preview.
+    /// Sustain extension is limited to half a second, and edits stay inside the preview.
     func updated(_ note: SPCVoiceNote, frames: Int, move: Int = 0, resize: Int = 0) -> Self {
         let original = Self.original(note, frames: frames)
-        let ticks = min(0, max(1 - original.count, trim + resize))
+        let maxTail = min(Self.maxHold, frames - original.upperBound)
+        let ticks = min(maxTail, max(1 - original.count, trim + resize))
         let count = original.count + ticks
         let dest = min(max(0, frames - count), max(0, original.lowerBound + offset + move))
         return Self(offset: dest - original.lowerBound, trim: ticks)
@@ -70,15 +72,26 @@ enum SPCTimingMix {
             let tail = edit.trim == 0 ? max(0, min(2560, cap - sourceSpan.upperBound, frames - destination.upperBound)) : 0
             let length = destination.count + tail
             let captureEnd = sourceSpan.lowerBound + length
-            let without = try SPCAnalysis.render(source, seconds: Double(captureEnd) / 32000, shifts: shifts,
+            let captureSeconds = Double(captureEnd) / 32000
+            let capturingHold = edit.trim > 0 && length > sourceSpan.count
+            let withNote: [Int16], without: [Int16]
+            if capturingHold {
+                withNote = try SPCAnalysis.render(source, seconds: captureSeconds, shifts: shifts, muteMask: muteMask, hold: note)
+                without = try SPCAnalysis.render(source, seconds: captureSeconds, shifts: shifts, muteMask: muteMask,
+                                                 hold: note, silenceHold: true)
+            } else {
+                withNote = reference
+                without = try SPCAnalysis.render(source, seconds: captureSeconds, shifts: shifts,
                                                  muteMask: muteMask, replace: [note.id])
-            guard without.count >= captureEnd*2 else { throw PlaybackError(message: "SNES timing capture ended early") }
+            }
+            guard withNote.count >= captureEnd*2, without.count >= captureEnd*2
+            else { throw PlaybackError(message: "SNES timing capture ended early") }
             for frame in 0..<length {
                 let fade = min(1.0, Double(length - frame - 1) / Double(min(128, max(1,length/4))))
                 for channel in 0..<2 {
                     let sourceIndex = (sourceSpan.lowerBound+frame)*2+channel
                     let outIndex = (destination.lowerBound+frame)*2+channel
-                    let delta = Int32(reference[sourceIndex]) - Int32(without[sourceIndex])
+                    let delta = Int32(withNote[sourceIndex]) - Int32(without[sourceIndex])
                     accum[outIndex] += Int32((Double(delta)*fade).rounded())
                 }
             }

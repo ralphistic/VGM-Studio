@@ -368,3 +368,27 @@ let storedTiming = StudioProject(title: "SNES timing", source: soundSPC, notes: 
 let (restoredTiming, _) = try StudioProject.openAny(storedTiming.encode())
 require(restoredTiming.spcTiming == storedTiming.spcTiming, "SNES timing did not survive saving")
 print("PASS: native-captured SNES note move and trim, preserved pitch, no-edit equivalence, and saved timing")
+
+func finiteSPCNote() -> Data {
+    var spc = [UInt8](audibleSPC())
+    var cpu: [UInt8] = [0x8f,0x4c,0xf2,0x8f,1,0xf3]
+    // DEC X/BNE loop, repeated long enough to establish sample playback.
+    for _ in 0..<20 { cpu += [0xcd,0,0x1d,0xd0,0xfd] }
+    cpu += [0x8f,0x5c,0xf2,0x8f,1,0xf3,0x2f,0xfe]
+    spc.replaceSubrange(0x300..<(0x300 + cpu.count), with: cpu)
+    return Data(spc)
+}
+let finiteSPC = finiteSPCNote()
+let finiteTrace = try SPCAnalysis.analyze(finiteSPC, seconds: 0.25)
+let finiteNote = finiteTrace.notes[0]
+let sustainedEdit = SPCTimingEdit().updated(finiteNote, frames: 8000, resize: 3200)
+require(sustainedEdit.trim == 3200, "Lengthen refused valid half-second sustain window")
+let finitePCM = try SPCAnalysis.render(finiteSPC, seconds: 0.25, shifts: [:])
+let sustainedPCM = try SPCTimingMix.render(source: finiteSPC, analysis: finiteTrace, shifts: [:],
+                                            edits: [finiteNote.id:sustainedEdit], muteMask: 0)
+let finiteEnd = Int(finiteNote.end / 32)
+require(finiteEnd < 2000 && rms(finitePCM, finiteEnd+600, finiteEnd+2100) < 10, "SPC hold fixture did not release")
+require(rms(sustainedPCM, finiteEnd+600, finiteEnd+2100)>100, "Native DSP hold did not sustain looping note")
+let heldPitch = hz(sustainedPCM, start:finiteEnd+600, end:finiteEnd+2100)
+require(abs(heldPitch/originalHz - 1) < 0.05, "Native hold changed pitch")
+print("PASS: hardware-DSP sustain extension past the original SPC key-off at unchanged pitch")

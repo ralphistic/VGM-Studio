@@ -18,6 +18,11 @@ struct Trace {
     bool replace[8] = {};
     int shift[8] = {};
     int note_id = 0;
+    int hold_id = -1;
+    int hold_voice = -1;
+    int64_t end_clock = 0;
+    bool silence_held = false;
+    uint8_t logical[128] = {};
 };
 thread_local Trace *active = nullptr;
 struct Scope {
@@ -42,6 +47,7 @@ const char *run(const void *data, int32_t size, int32_t frames, Trace &trace, ui
     if (auto error = spc->load_spc(data, size)) return error;
     if (mute_mask) spc->mute_voices(mute_mask);
     const auto bytes = static_cast<const uint8_t*>(data);
+    for (int i = 0; i < 128; ++i) trace.logical[i] = bytes[0x10100 + i];
     for (int v = 0; v < 8; ++v) {
         trace.volume[v][0] = bytes[0x10100 + v * 16];
         trace.volume[v][1] = bytes[0x10101 + v * 16];
@@ -65,8 +71,12 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
     const int64_t moment = std::max(active->last, active->base + clock);
     active->last = moment;
     if (active->callback) active->callback(active->context, moment, static_cast<uint8_t>(address), data);
-    if (active->edits.empty()) return data;
+    if (active->edits.empty() && active->hold_id < 0) return data;
     const int reg = address & 15, voice = address >> 4;
+    active->logical[address] = data;
+    const bool is_hold = active->hold_voice >= 0 && moment >= active->end_clock;
+    if (is_hold && address == 0x5c) return data & ~(1 << active->hold_voice);
+    if (is_hold && voice == active->hold_voice && reg <= 7) return dsp->read(address);
     if (reg == 0 || reg == 1) {
         active->volume[voice][reg] = data;
         if (active->replace[voice]) return 0;
@@ -78,9 +88,17 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
         }
     } else if (address == 0x4c) {
         for (int v = 0; v < 8; ++v) if (data & (1 << v)) {
-            const auto it = active->edits.find(active->note_id++);
+            const int id = active->note_id++;
+            if (is_hold && active->hold_voice == v) {
+                data &= static_cast<uint8_t>(~(1 << v));
+                continue;
+            }
+            const bool target = active->hold_id == id;
+            if (target) active->hold_voice = v;
+            const auto it = active->edits.find(id);
             const int next = it == active->edits.end() ? 0 : it->second.semitones;
-            const bool replacement = it != active->edits.end() && it->second.mute_original;
+            const bool replacement = (target && active->silence_held) ||
+                (it != active->edits.end() && it->second.mute_original);
             if (replacement != active->replace[v]) {
                 active->replace[v] = replacement;
                 dsp->write((v << 4), replacement ? 0 : active->volume[v][0]);
@@ -96,8 +114,12 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
 }
 
 int studio_spc_dsp_read(int address, int actual) {
-    if (!active || (address & 15) > 3) return actual;
+    if (!active) return actual;
     const int voice = address >> 4, reg = address & 15;
+    if (active->hold_voice >= 0 && active->last >= active->end_clock &&
+        (address == 0x5c || address == 0x4c || (voice == active->hold_voice && reg <= 7)))
+        return active->logical[address];
+    if (reg > 3) return actual;
     if (reg < 2) return active->replace[voice] ? active->volume[voice][reg] : actual;
     return active->shift[voice] ? active->raw[voice][reg - 2] : actual;
 }
@@ -113,8 +135,18 @@ const char *studio_spc_trace(const void *data, int32_t size, int32_t frames,
 
 const char *studio_spc_render(const void *data, int32_t size, int32_t frames,
                              const studio_spc_pitch_edit *edits, int32_t count, uint8_t mute_mask, int16_t *out) {
-    if (!out || count < 0 || count > 100000 || (count && !edits)) return "Invalid SPC pitch edits";
+    return studio_spc_render_hold(data, size, frames, edits, count, mute_mask, -1, 0, 0, out);
+}
+
+const char *studio_spc_render_hold(const void *data, int32_t size, int32_t frames,
+                                  const studio_spc_pitch_edit *edits, int32_t count, uint8_t mute_mask,
+                                  int32_t hold_id, int64_t end_clock, uint8_t silence_held, int16_t *out) {
+    if (!out || count < 0 || count > 100000 || (count && !edits) || hold_id < -1 ||
+        hold_id >= 100000 || end_clock < 0 || silence_held > 1) return "Invalid SPC edits";
     Trace trace;
+    trace.hold_id = hold_id;
+    trace.end_clock = end_clock;
+    trace.silence_held = silence_held != 0;
     for (int i = 0; i < count; ++i) {
         const auto &edit = edits[i];
         if (edit.note_id < 0 || edit.semitones < -24 || edit.semitones > 24 ||
