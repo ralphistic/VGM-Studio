@@ -384,7 +384,8 @@ struct StudioView: View {
         defer { try? FileManager.default.removeItem(at: dir) }
         do {
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
-            let url = dir.appendingPathComponent("Simulator Smoke.vgz")
+            let ext = ProcessInfo.processInfo.environment["VGM_STUDIO_UI_FIXTURE_KIND"] == "spc" ? "spc" : "vgz"
+            let url = dir.appendingPathComponent("Simulator Smoke." + ext)
             try data.write(to:url)
             await player.load(url)
         } catch { pickerStatus = error.localizedDescription }

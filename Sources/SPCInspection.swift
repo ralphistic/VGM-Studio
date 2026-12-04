@@ -16,7 +16,8 @@ struct SPCInspection: View {
     @State private var timelineStart = 0.0
     @State private var share: StudioShare?
     @State private var selected: SPCVoiceNote?
-    @GestureState private var dragPixels: CGFloat = 0
+    @State private var dragPreview: SPCRollGrid.Edit?
+    @State private var pitchFocus: Int?
     private var timing: [Int:SPCTimingEdit] { player.spcTiming }
     private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || !player.fmGroups.isEmpty }
     private var fmIDs: Set<Int> { player.fmGroups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) } }
@@ -48,6 +49,7 @@ struct SPCInspection: View {
     private func transpose(_ delta: Int) {
         guard let selected else { return }
         let shift = min(24, max(-24, (shifts[selected.id] ?? 0) + delta))
+        guard delta != 0 else { return }
         if shift == 0 { player.spcShifts.removeValue(forKey: selected.id) }
         else { player.spcShifts[selected.id] = shift }
         editedAudio?.stop()
@@ -71,7 +73,7 @@ struct SPCInspection: View {
     @ViewBuilder private func noteTimingControls(_ note: SPCVoiceNote, frames: Int) -> some View {
         let bounds = (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
         Text(String(format: "Start %.3fs · Length %.3fs", Double(bounds.lowerBound)/32000, Double(bounds.count)/32000))
-            .font(.caption.monospacedDigit())
+            .font(.caption.monospacedDigit()).accessibilityIdentifier("spc.timing")
         if fmIDs.contains(note.id) {
             Text("Clear this note’s FM swap to edit its timing.").font(.caption).foregroundStyle(.secondary)
         } else {
@@ -127,7 +129,7 @@ struct SPCInspection: View {
         .navigationTitle("SNES voices")
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .onDisappear { editedAudio?.stop() }
-        .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil }
+        .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil; pitchFocus = nil; dragPreview = nil }
         .task {
             guard result == nil, issue == nil else { return }
             do { result = try await player.inspectSPC() }
@@ -139,7 +141,7 @@ struct SPCInspection: View {
         Section("DSP trace") {
             Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
             if result.truncated { Text("Event limit reached; some events are not shown.") }
-            Text("Tap to select. Drag to move, or use the length controls below. Only looping samples can sustain past their original ending.").font(.caption).foregroundStyle(.secondary)
+            Text("Tap a note to select it. Drag left or right to move it in time, or up or down to snap by semitone.").font(.caption).foregroundStyle(.secondary)
             Picker("Voice", selection: $selectedVoice) {
                 ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
             }
@@ -158,9 +160,16 @@ struct SPCInspection: View {
             let notes = result.notes.filter { $0.voice == selectedVoice }
             if notes.isEmpty { Text("No new key-ons on this voice") }
             else { voiceRoll(notes, seconds: result.seconds) }
+            Text("Pitch rows are relative to the SNES sample’s native rate.").font(.caption).foregroundStyle(.secondary)
             if let selected, selected.voice == selectedVoice {
+                if let rate = selected.pitch.first?.rate, rate > 0 {
+                    Button(pitchFocus == nil ? "Focus pitch rows" : "Show all pitches") {
+                        if pitchFocus == nil { pitchFocus = Int(SPCRollGrid.pitch(rate: rate, shift: shifts[selected.id] ?? 0).rounded()) }
+                        else { pitchFocus = nil }
+                    }.disabled(rendering)
+                }
                 HStack {
-                    Text(String(format: "Pitch %+d st", shifts[selected.id] ?? 0)).monospacedDigit()
+                    Text(String(format: "Pitch %+d st", shifts[selected.id] ?? 0)).monospacedDigit().accessibilityIdentifier("spc.pitchEdit")
                     Spacer()
                     Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
                     Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
@@ -278,83 +287,135 @@ struct SPCInspection: View {
     }
 
     private func voiceRoll(_ notes: [SPCVoiceNote], seconds: Double) -> some View {
-        func tuned(_ rate: Int, note: SPCVoiceNote) -> Int {
-            min(0x3fff, Int((Double(rate) * pow(2, Double(shifts[note.id] ?? 0) / 12)).rounded()))
-        }
-        let rateValues = notes.flatMap { note in note.pitch.map { tuned($0.rate, note: note) } }
-        let low = log2(Double(max(1, rateValues.min() ?? 1)))
-        let high = log2(Double(max(1, rateValues.max() ?? 1)))
-        let frames = max(1, Int(seconds * 32000))
+        let frames = max(1,Int(seconds*32000))
         let shown = timelineZoom > 0 ? min(frames,timelineZoom*32000) : frames
         let origin = min(frames-shown,max(0,Int(timelineStart*32000)))
-        let swapped = fmIDs
-        return Canvas { context, size in
-            func x(_ frame: Int) -> CGFloat { CGFloat(frame-origin) / CGFloat(shown) * size.width }
-            func y(_ rate: Int) -> CGFloat {
-                let fraction = (log2(Double(max(1, rate))) - low) / max(high - low, 0.1)
-                return 12 + CGFloat(1 - fraction) * (size.height - 24)
-            }
-            for note in notes {
-                let edit = timing[note.id] ?? SPCTimingEdit()
-                let original = SPCTimingEdit.original(note, frames: frames)
-                let drag = note.id == selected?.id ? Int((Double(dragPixels / max(1, size.width)) * Double(shown)).rounded()) : 0
-                let span = edit.updated(note, frames: frames, move: drag).bounds(note, frames: frames)
-                guard span.lowerBound < origin+shown, span.upperBound > origin else { continue }
-                var path = Path()
-                var last = note.pitch.first?.rate ?? 0
-                path.move(to: CGPoint(x: x(span.lowerBound), y: y(tuned(last, note: note))))
-                for point in note.pitch.dropFirst() {
-                    let local = Int(point.clock / 32) - original.lowerBound
-                    if local >= span.count { break }
-                    last = point.rate
-                    path.addLine(to: CGPoint(x: x(span.lowerBound + local), y: y(tuned(last, note: note))))
-                }
-                path.addLine(to: CGPoint(x: max(x(span.lowerBound) + 1, x(span.upperBound)), y: y(tuned(last, note: note))))
-                context.stroke(path, with: .color(selected?.id == note.id ? .yellow : swapped.contains(note.id) ? .purple : .teal), lineWidth: selected?.id == note.id ? 3 : 2)
-            }
+        let visible = notes.filter {
+            let span = noteSpan($0, frames: frames)
+            return span.lowerBound < origin+shown && span.upperBound > origin
         }
-        .frame(height: 100)
+        let grid = SPCRollGrid(pitches: visible.flatMap { note in
+            note.pitch.filter { $0.rate > 0 }.map { SPCRollGrid.pitch(rate:$0.rate,shift:shifts[note.id] ?? 0) }
+        }, focus: pitchFocus)
+        return Canvas { context,size in
+            paintRoll(visible, context: context, size: size, grid: grid, frames: frames, origin: origin, shown: shown)
+        }
+        .frame(height: SPCRollGrid.plotHeight)
         .overlay {
             GeometryReader { geometry in
-                let width = max(1, geometry.size.width)
-                let tolerance = max(1, Int(8 / width * CGFloat(shown)))
-                Rectangle().fill(.clear).contentShape(Rectangle())
-                    .gesture(timingGesture(notes, frames: frames, origin: origin, shown: shown, width: width, tolerance: tolerance))
+                let width = Double(geometry.size.width)
+                SPCRollTouch(
+                    accepts: { p, axis in rollAccepts(p,axis:axis,width:width,grid:grid,frames:frames,origin:origin,shown:shown) },
+                    tapped: { p in rollSelect(p,notes:visible,width:width,frames:frames,origin:origin,shown:shown) },
+                    dragged: { axis, distance, ended in
+                        let drag = grid.edit(axis:axis,dx:Double(distance.x),dy:Double(distance.y),
+                                             framesPerPoint:Double(shown)/max(1,width-SPCRollGrid.labelWidth),
+                                             initialShift:selected.map { shifts[$0.id] ?? 0 } ?? 0)
+                        if ended {
+                            dragPreview = nil
+                            guard let selected else { return }
+                            switch drag {
+                            case .time(let move): if move != 0 { retime(selected,move:move) }
+                            case .pitch(let delta): transpose(delta)
+                            }
+                        } else { dragPreview = drag }
+                    },
+                    cancelled: { dragPreview = nil }
+                )
+                .accessibilityHidden(true)
             }
         }
         .background(.quaternary)
         .clipped()
-        .accessibilityLabel("Relative sample pitch over time")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("SNES piano roll")
+        .accessibilityIdentifier("spc.roll")
     }
 
-    private func timingGesture(_ notes: [SPCVoiceNote], frames: Int, origin: Int, shown: Int, width: CGFloat, tolerance: Int) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-        .updating($dragPixels) { event, offset, _ in
-            guard !rendering, let selected, selected.voice == selectedVoice, !fmIDs.contains(selected.id),
-                  abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
-            let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
-            let start = origin + Int(event.startLocation.x / width * CGFloat(shown))
-            if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
-                offset = event.translation.width
+    private func noteSpan(_ note: SPCVoiceNote, frames: Int) -> Range<Int> {
+        (timing[note.id] ?? SPCTimingEdit()).bounds(note,frames:frames)
+    }
+
+    private func paintedPitch(_ note: SPCVoiceNote, localFrame: Int, extra: Int = 0) -> Double {
+        let clock = note.start + Int64(max(0,localFrame))*32
+        let rate = note.pitch.last { $0.clock <= clock }?.rate ?? note.pitch.first?.rate ?? 0
+        return SPCRollGrid.pitch(rate:rate,shift:(shifts[note.id] ?? 0)+extra)
+    }
+
+    private func paintRoll(_ notes: [SPCVoiceNote], context: GraphicsContext, size: CGSize, grid: SPCRollGrid,
+                           frames: Int, origin: Int, shown: Int) {
+        let left = CGFloat(SPCRollGrid.labelWidth), width = max(1,size.width-left)
+        func x(_ tick: Int) -> CGFloat { left + CGFloat(tick-origin)/CGFloat(shown)*width }
+        let swapped = fmIDs
+        for row in grid.rows {
+            let isOctave = row % 12 == 0
+            if grid.rowHeight < 1 && !isOctave { continue }
+            let y = CGFloat(grid.y(Double(row)))
+            var line = Path()
+            line.move(to:CGPoint(x:left,y:y))
+            line.addLine(to:CGPoint(x:size.width,y:y))
+            context.stroke(line,with:.color(.secondary.opacity(isOctave ? 0.55 : 0.22)),lineWidth:isOctave ? 0.8 : 0.45)
+            if isOctave || (grid.rowHeight >= 12 && row % 2 == 0) {
+                let label = Text(row > 0 ? "+\(row)" : "\(row)").font(.system(size:9,design:.monospaced)).foregroundStyle(.secondary)
+                context.draw(label,at:CGPoint(x:left-4,y:y),anchor:.trailing)
             }
         }
-        .onEnded { event in
-            guard !rendering else { return }
-            let start = origin + Int(event.startLocation.x / width * CGFloat(shown))
-            if abs(event.translation.width) > 4, abs(event.translation.width) > abs(event.translation.height) * 1.5,
-               let selected, selected.voice == selectedVoice {
-                let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
-                if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
-                    retime(selected, move: Int(event.translation.width / width * CGFloat(shown)))
+        var plot = context
+        plot.clip(to:Path(CGRect(x:left,y:0,width:width,height:size.height)))
+        for note in notes {
+            let edit = timing[note.id] ?? SPCTimingEdit()
+            var moved = 0, transpose = 0
+            if note.id == selected?.id {
+                switch dragPreview {
+                case .time(let delta): moved=delta
+                case .pitch(let delta): transpose=delta
+                case nil: break
                 }
-                return
             }
-            guard abs(event.translation.height) < 5 else { return }
-            func span(_ note: SPCVoiceNote) -> Range<Int> {
-                (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
+            let span = edit.updated(note,frames:frames,move:moved).bounds(note,frames:frames)
+            guard span.lowerBound < origin+shown, span.upperBound > origin else { continue }
+            let shift = (shifts[note.id] ?? 0)+transpose
+            var last = note.pitch.first?.rate ?? 0
+            var path = Path()
+            func y(_ rate: Int) -> CGFloat { CGFloat(grid.y(SPCRollGrid.pitch(rate:rate,shift:shift))) }
+            path.move(to:CGPoint(x:x(span.lowerBound),y:y(last)))
+            for point in note.pitch.dropFirst() {
+                let local = Int((point.clock-note.start)/32)
+                if local >= span.count { break }
+                last=point.rate
+                path.addLine(to:CGPoint(x:x(span.lowerBound+local),y:y(last)))
             }
-            selected = notes.last { span($0).contains(start) }
-                ?? notes.min { abs(span($0).lowerBound - start) < abs(span($1).lowerBound - start) }
+            path.addLine(to:CGPoint(x:max(x(span.lowerBound)+1,x(span.upperBound)),y:y(last)))
+            let highlighted = selected?.id == note.id
+            let hue: Color = highlighted ? .yellow : (swapped.contains(note.id) ? .purple : .teal)
+            plot.stroke(path,with:.color(hue),lineWidth:highlighted ? 3 : 2)
+        }
+    }
+
+    private func rollAccepts(_ point: CGPoint, axis: SPCRollGrid.Axis, width: Double, grid: SPCRollGrid,
+                             frames: Int, origin: Int, shown: Int) -> Bool {
+        guard !rendering, let selected, selected.voice == selectedVoice, Double(point.x) >= SPCRollGrid.labelWidth else { return false }
+        let frame = SPCRollGrid.frame(at:Double(point.x),width:width,origin:origin,visibleFrames:shown)
+        let span = noteSpan(selected,frames:frames)
+        let tolerance = Int(10*Double(shown)/max(1,width-SPCRollGrid.labelWidth))
+        guard frame >= span.lowerBound-tolerance, frame <= span.upperBound+tolerance else { return false }
+        switch axis {
+        case .time: return !fmIDs.contains(selected.id)
+        case .pitch:
+            guard (selected.pitch.first?.rate ?? 0) > 0 else { return false }
+            let y = grid.y(paintedPitch(selected,localFrame:min(span.count-1,frame-span.lowerBound)))
+            return abs(Double(point.y)-y) <= max(14,min(28,grid.rowHeight*1.3))
+        }
+    }
+
+    private func rollSelect(_ point: CGPoint, notes: [SPCVoiceNote], width: Double,
+                            frames: Int, origin: Int, shown: Int) {
+        guard !rendering, Double(point.x) >= SPCRollGrid.labelWidth else { return }
+        let frame = SPCRollGrid.frame(at:Double(point.x),width:width,origin:origin,visibleFrames:shown)
+        selected=notes.last { noteSpan($0,frames:frames).contains(frame) }
+            ?? notes.min { abs(noteSpan($0,frames:frames).lowerBound-frame) < abs(noteSpan($1,frames:frames).lowerBound-frame) }
+        if pitchFocus != nil, let selected, (selected.pitch.first?.rate ?? 0) > 0 {
+            pitchFocus = Int(paintedPitch(selected,localFrame:0).rounded())
         }
     }
 

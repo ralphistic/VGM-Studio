@@ -7,15 +7,16 @@ enum RollMath {
         guard !chosen.isEmpty else{return notes}
         let start=chosen.map{$0.start+$0.offset}.min() ?? 0
         let end=chosen.map{$0.end+$0.offset+$0.resize}.max() ?? 0
-        let lower=chosen.map{Int($0.pitch.rounded())+$0.shift}.min() ?? 0
-        let upper=chosen.map{Int($0.pitch.rounded())+$0.shift}.max() ?? 127
+        let pitches=chosen.filter{pitched($0.channel)}.map{Int($0.pitch.rounded())+$0.shift}
+        let lower=pitches.min() ?? 0
+        let upper=pitches.max() ?? 127
         let time=min(max(dt,-start),max(0,StudioTimeline.maxFrames-end))
-        let pitch=min(max(dp,-lower),127-upper)
+        let pitch=min(max(dp,min(0,-lower)),max(0,127-upper))
         let shortest=chosen.map{$0.end-$0.start+$0.resize}.min() ?? 1
         let length=min(max(resize,1-shortest),max(0,StudioTimeline.maxFrames-end-time))
         return notes.map { n in
             guard ids.contains(n.id) else{return n}
-            var x=n;x.offset+=time;x.shift+=pitch;x.resize+=length;return x
+            var x=n;x.offset+=time;if pitched(x.channel) {x.shift+=pitch};x.resize+=length;return x
         }
     }
 }
@@ -62,7 +63,7 @@ extension RollMath {
 }
 
 extension RollMath {
-    static func pitched(_ channel:Int)->Bool { channel<6 || (8...10).contains(channel) }
+    static func pitched(_ channel:Int)->Bool { (0...5).contains(channel) || (8...10).contains(channel) }
     static func pitchRange(_ pitches:[Int])->ClosedRange<Int> {
         let lo=min(127,max(0,(pitches.min() ?? 48)-3))
         let hi=min(127,max(0,(pitches.max() ?? 72)+3))

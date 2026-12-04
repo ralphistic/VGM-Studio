@@ -21,7 +21,7 @@ jobs:
         run: |
           cmake -S vendor/gme -B vendor/host -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
           cmake --build vendor/host --parallel 3
-          swiftc -import-objc-header Sources/Bridge.h -I vendor/gme/gme Sources/FMScore.swift Sources/RollMath.swift Sources/StudioProject.swift Sources/WaveExport.swift Sources/SPCAnalysis.swift Sources/BRRInstrument.swift Sources/FMSPCReplacement.swift Sources/SPCTiming.swift Sources/SPCPlaybackProfile.swift Sources/SPCStreamingExport.swift Sources/VGZImport.swift Tests/main.swift -L vendor/host/gme -lgme -lc++ -lz -o /tmp/vgm-regression
+          swiftc -import-objc-header Sources/Bridge.h -I vendor/gme/gme Sources/FMScore.swift Sources/RollMath.swift Sources/StudioProject.swift Sources/WaveExport.swift Sources/SPCAnalysis.swift Sources/BRRInstrument.swift Sources/FMSPCReplacement.swift Sources/SPCTiming.swift Sources/SPCPlaybackProfile.swift Sources/SPCStreamingExport.swift Sources/VGZImport.swift Sources/SPCRollGrid.swift Tests/main.swift -L vendor/host/gme -lgme -lc++ -lz -o /tmp/vgm-regression
           /tmp/vgm-regression
       - name: Compile and package
         run: |
@@ -50,7 +50,7 @@ jobs:
           cmake -S vendor/gme -B vendor/sim -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
           cmake --build vendor/sim --parallel 4
           xcodegen generate
-      - name: Launch iPhone and exercise compressed-track edit
+      - name: Launch iPhone and exercise VGZ and SPC edits
         run: |
           device="$(xcrun simctl list devices available --json | python3 -c '
           import json,sys

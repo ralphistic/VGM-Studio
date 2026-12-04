@@ -580,3 +580,24 @@ let changedVGZWAV = try renderWAV(editedFromVGZ,to:testDir.appendingPathComponen
 require((try Data(contentsOf:changedVGZWAV.url)) != rawPreview,"Edited VGZ export was the unedited sound")
 try FileManager.default.removeItem(at:testDir)
 print("PASS: direct VGZ import/waveform equivalence, bounded valid stream, corrupt/oversized rejection, project reload and edited WAV")
+
+let pitchGrid = SPCRollGrid(pitches:[SPCRollGrid.pitch(rate:2048)])
+let h = pitchGrid.rowHeight
+require(pitchGrid.rows == (-18 ... -6), "SNES pitch grid drifted off the sample-relative reference")
+let gridDistance = pitchGrid.y(-12)-pitchGrid.y(-11)
+require(abs(gridDistance-h)<0.0001, "SNES displayed row spacing is not one semitone")
+require(pitchGrid.edit(axis:.pitch,dx:90,dy:-0.49*h,framesPerPoint:100,initialShift:0) == .pitch(0), "Sub-semitone drag snapped too early")
+require(pitchGrid.edit(axis:.pitch,dx:90,dy:-1.51*h,framesPerPoint:100,initialShift:0) == .pitch(2), "Vertical drag did not snap by semitone")
+require(pitchGrid.edit(axis:.pitch,dx:0,dy:-5*h,framesPerPoint:100,initialShift:23) == .pitch(1), "Pitch preview exceeded the render bounds")
+require(pitchGrid.edit(axis:.time,dx:7,dy:-50,framesPerPoint:100,initialShift:0) == .time(700), "Horizontal timing drag leaked into pitch")
+require(SPCRollGrid.axis(x:10,y:25) == .pitch && SPCRollGrid.axis(x:35,y:10) == .time && SPCRollGrid.axis(x:11,y:12) == nil, "Ambiguous drags did not preserve independent axes")
+require(SPCRollGrid.frame(at:30,width:330,origin:100,visibleFrames:900) == 100
+    && SPCRollGrid.frame(at:180,width:330,origin:100,visibleFrames:900) == 550,
+    "Semitone labels shifted the selected timing position")
+
+let melodyDragNote=FMNote(id:10381,channel:0,start:0,end:1000,pitch:126,patch:n.patch)
+let noiseDragNote=FMNote(id:10382,channel:11,start:0,end:400,pitch:127,patch:[1,2])
+let mixedDrag = RollMath.transform([melodyDragNote,noiseDragNote],ids:[melodyDragNote.id,noiseDragNote.id],dt:44,dp:4,resize:0)
+require(mixedDrag[0].shift == 1 && mixedDrag[1].shift == 0 && mixedDrag.allSatisfy{$0.offset == 44},
+        "Genesis mixed drag transposed percussion or failed to preserve timing")
+print("PASS: SNES stable semitone rows, snapped and bounded pitch drag, timing axis, and Genesis percussion preservation")
