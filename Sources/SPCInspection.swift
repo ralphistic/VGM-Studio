@@ -12,6 +12,8 @@ struct SPCInspection: View {
     @State private var result: SPCAnalysis?
     @State private var issue: String?
     @State private var selectedVoice = 0
+    @State private var timelineZoom = 0
+    @State private var timelineStart = 0.0
     @State private var share: StudioShare?
     @State private var selected: SPCVoiceNote?
     @GestureState private var dragPixels: CGFloat = 0
@@ -141,6 +143,18 @@ struct SPCInspection: View {
             Picker("Voice", selection: $selectedVoice) {
                 ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
             }
+            Picker("Timeline view", selection: $timelineZoom) {
+                Text("Full").tag(0)
+                Text("30 sec").tag(30)
+                Text("15 sec").tag(15)
+            }.pickerStyle(.segmented)
+            if timelineZoom > 0, result.seconds > Double(timelineZoom) {
+                let limit = result.seconds - Double(timelineZoom)
+                Slider(value: Binding(get: { min(timelineStart, limit) }, set: { timelineStart = $0 }), in: 0...limit)
+                    .accessibilityLabel("Timeline start")
+                Text(String(format: "%.1f–%.1f s", min(timelineStart,limit), min(timelineStart,limit)+Double(timelineZoom)))
+                    .font(.caption.monospacedDigit())
+            }
             let notes = result.notes.filter { $0.voice == selectedVoice }
             if notes.isEmpty { Text("No new key-ons on this voice") }
             else { voiceRoll(notes, seconds: result.seconds) }
@@ -161,7 +175,7 @@ struct SPCInspection: View {
             if let result { fmSwapControls(result) }
             Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
             if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
-            Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
+            Button("Export edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
             Button("Save editable project") {
                 Task {
                     do { share = try await player.saveSPCProject() }
@@ -271,9 +285,11 @@ struct SPCInspection: View {
         let low = log2(Double(max(1, rateValues.min() ?? 1)))
         let high = log2(Double(max(1, rateValues.max() ?? 1)))
         let frames = max(1, Int(seconds * 32000))
+        let shown = timelineZoom > 0 ? min(frames,timelineZoom*32000) : frames
+        let origin = min(frames-shown,max(0,Int(timelineStart*32000)))
         let swapped = fmIDs
         return Canvas { context, size in
-            func x(_ frame: Int) -> CGFloat { CGFloat(frame) / CGFloat(frames) * size.width }
+            func x(_ frame: Int) -> CGFloat { CGFloat(frame-origin) / CGFloat(shown) * size.width }
             func y(_ rate: Int) -> CGFloat {
                 let fraction = (log2(Double(max(1, rate))) - low) / max(high - low, 0.1)
                 return 12 + CGFloat(1 - fraction) * (size.height - 24)
@@ -281,8 +297,9 @@ struct SPCInspection: View {
             for note in notes {
                 let edit = timing[note.id] ?? SPCTimingEdit()
                 let original = SPCTimingEdit.original(note, frames: frames)
-                let drag = note.id == selected?.id ? Int((Double(dragPixels / max(1, size.width)) * Double(frames)).rounded()) : 0
+                let drag = note.id == selected?.id ? Int((Double(dragPixels / max(1, size.width)) * Double(shown)).rounded()) : 0
                 let span = edit.updated(note, frames: frames, move: drag).bounds(note, frames: frames)
+                guard span.lowerBound < origin+shown, span.upperBound > origin else { continue }
                 var path = Path()
                 var last = note.pitch.first?.rate ?? 0
                 path.move(to: CGPoint(x: x(span.lowerBound), y: y(tuned(last, note: note))))
@@ -300,34 +317,35 @@ struct SPCInspection: View {
         .overlay {
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
-                let tolerance = max(1, Int(8 / width * CGFloat(frames)))
+                let tolerance = max(1, Int(8 / width * CGFloat(shown)))
                 Rectangle().fill(.clear).contentShape(Rectangle())
-                    .gesture(timingGesture(notes, frames: frames, width: width, tolerance: tolerance))
+                    .gesture(timingGesture(notes, frames: frames, origin: origin, shown: shown, width: width, tolerance: tolerance))
             }
         }
         .background(.quaternary)
+        .clipped()
         .accessibilityLabel("Relative sample pitch over time")
     }
 
-    private func timingGesture(_ notes: [SPCVoiceNote], frames: Int, width: CGFloat, tolerance: Int) -> some Gesture {
+    private func timingGesture(_ notes: [SPCVoiceNote], frames: Int, origin: Int, shown: Int, width: CGFloat, tolerance: Int) -> some Gesture {
         DragGesture(minimumDistance: 0)
         .updating($dragPixels) { event, offset, _ in
             guard !rendering, let selected, selected.voice == selectedVoice, !fmIDs.contains(selected.id),
                   abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
             let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
-            let start = Int(event.startLocation.x / width * CGFloat(frames))
+            let start = origin + Int(event.startLocation.x / width * CGFloat(shown))
             if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
                 offset = event.translation.width
             }
         }
         .onEnded { event in
             guard !rendering else { return }
-            let start = Int(event.startLocation.x / width * CGFloat(frames))
+            let start = origin + Int(event.startLocation.x / width * CGFloat(shown))
             if abs(event.translation.width) > 4, abs(event.translation.width) > abs(event.translation.height) * 1.5,
                let selected, selected.voice == selectedVoice {
                 let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
                 if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
-                    retime(selected, move: Int(event.translation.width / width * CGFloat(frames)))
+                    retime(selected, move: Int(event.translation.width / width * CGFloat(shown)))
                 }
                 return
             }

@@ -17,14 +17,19 @@ final class LiveAudio {
     private var active = false
     private var mask: Int32 = 0
     let limit: Int
-    init(data: Data, seconds: Double) throws {
+    private let spc: SPCPlaybackProfile?
+    private let fadeFrame: Int?
+    init(data: Data, seconds: Double, spc: SPCPlaybackProfile? = nil) throws {
         var handle: OpaquePointer?
         let error = data.withUnsafeBytes { gme_open_data($0.baseAddress,$0.count,&handle,44100) }
         if let error { throw PlaybackError(message:String(cString:error)) }
         guard let handle else { throw PlaybackError(message:"No emulator") }
         emu = handle
         sourceData = data
-        limit = max(1,Int(seconds*44100))
+        limit = max(1,Int((seconds*44100).rounded()))
+        self.spc = spc
+        self.fadeFrame = spc?.fadeStartSeconds.map { Int(($0 * 44100).rounded()) }
+        if spc != nil { gme_set_autoload_playback_limit(handle,0) }
         gme_ignore_silence(handle,1)
         if let error = gme_start_track(handle,0) {
             let message = String(cString:error)
@@ -50,7 +55,17 @@ final class LiveAudio {
                 }
                 if err != nil { self.active=false; break }
                 if buffers.count>=2, let l=buffers[0].mData?.assumingMemoryBound(to:Float.self), let r=buffers[1].mData?.assumingMemoryBound(to:Float.self) {
-                    for i in 0..<chunk { l[offset+i]=Float(self.scratch[2*i])/32768; r[offset+i]=Float(self.scratch[2*i+1])/32768 }
+                    if let fade = self.fadeFrame, self.frames + offset + chunk > fade {
+                        let span = Float(max(1,self.limit-fade-1))
+                        for i in 0..<chunk {
+                            let frame = self.frames+offset+i
+                            let gain = min(1,max(0,Float(self.limit-frame-1)/span)) / 32768
+                            l[offset+i] = Float(self.scratch[2*i]) * gain
+                            r[offset+i] = Float(self.scratch[2*i+1]) * gain
+                        }
+                    } else {
+                        for i in 0..<chunk { l[offset+i]=Float(self.scratch[2*i])/32768; r[offset+i]=Float(self.scratch[2*i+1])/32768 }
+                    }
                 }
                 offset+=chunk
             }
@@ -89,6 +104,7 @@ final class LiveAudio {
             var candidate:OpaquePointer?
             let openError=data.withUnsafeBytes {gme_open_data($0.baseAddress,$0.count,&candidate,44100)}
             guard openError==nil,let next=candidate else {DispatchQueue.main.async{completion(false,"Unable to prepare seek")};return}
+            if self.spc != nil { gme_set_autoload_playback_limit(next,0) }
             gme_ignore_silence(next,1)
             let err=gme_start_track(next,0) ?? gme_seek_samples(next,Int32(target*2))
             if let err {let message=String(cString:err);gme_delete(next);DispatchQueue.main.async{completion(false,message)};return}

@@ -10,6 +10,9 @@ namespace {
 struct Trace {
     studio_spc_dsp_callback callback = nullptr;
     void *context = nullptr;
+    studio_spc_pcm_callback sink = nullptr;
+    void *sink_context = nullptr;
+    int capture_start = 0;
     int64_t base = 0;
     int64_t last = 0;
     std::unordered_map<int,studio_spc_pitch_edit> edits;
@@ -39,8 +42,24 @@ int write_pitch(Spc_Dsp *dsp, int voice) {
     dsp->write((voice << 4) | 3, (tuned >> 8) | (high & 0xc0));
     return tuned | ((high & 0xc0) << 8);
 }
+const char *prepare_edits(Trace &trace, const studio_spc_pitch_edit *edits, int32_t count,
+                          int32_t hold_id, int64_t end_clock, uint8_t silence_held) {
+    if (count < 0 || count > 100000 || (count && !edits) || hold_id < -1 ||
+        hold_id >= 100000 || end_clock < 0 || silence_held > 1) return "Invalid SPC edits";
+    trace.hold_id = hold_id;
+    trace.end_clock = end_clock;
+    trace.silence_held = silence_held != 0;
+    for (int i = 0; i < count; ++i) {
+        const auto &edit = edits[i];
+        if (edit.note_id < 0 || edit.semitones < -24 || edit.semitones > 24 ||
+            (edit.mute_original != 0 && edit.mute_original != 1) ||
+            !trace.edits.emplace(edit.note_id, edit).second) return "Invalid SPC pitch edit";
+    }
+    return nullptr;
+}
+
 const char *run(const void *data, int32_t size, int32_t frames, Trace &trace, uint8_t mute_mask, int16_t *out) {
-    if (!data || size < 0x10180 || frames < 1 || frames > 32000 * 60)
+    if (!data || size < 0x10180 || frames < 1 || frames > 32000 * 300)
         return "Invalid SPC trace input";
     std::unique_ptr<Snes_Spc> spc(new Snes_Spc);
     if (auto error = spc->init()) return error;
@@ -59,6 +78,11 @@ const char *run(const void *data, int32_t size, int32_t frames, Trace &trace, ui
     for (int done = 0; done < frames;) {
         const int count = std::min(frames - done, 1024);
         if (auto error = spc->play(count * 2, out ? out + done * 2 : scratch)) return error;
+        if (trace.sink && done + count > trace.capture_start) {
+            const int begin = std::max(done, trace.capture_start);
+            if (trace.sink(trace.sink_context, begin, scratch + (begin-done)*2, done+count-begin))
+                return "SPC render stopped";
+        }
         done += count;
         trace.base = static_cast<int64_t>(done) * 32;
     }
@@ -141,17 +165,21 @@ const char *studio_spc_render(const void *data, int32_t size, int32_t frames,
 const char *studio_spc_render_hold(const void *data, int32_t size, int32_t frames,
                                   const studio_spc_pitch_edit *edits, int32_t count, uint8_t mute_mask,
                                   int32_t hold_id, int64_t end_clock, uint8_t silence_held, int16_t *out) {
-    if (!out || count < 0 || count > 100000 || (count && !edits) || hold_id < -1 ||
-        hold_id >= 100000 || end_clock < 0 || silence_held > 1) return "Invalid SPC edits";
+    if (!out) return "Missing SPC output";
     Trace trace;
-    trace.hold_id = hold_id;
-    trace.end_clock = end_clock;
-    trace.silence_held = silence_held != 0;
-    for (int i = 0; i < count; ++i) {
-        const auto &edit = edits[i];
-        if (edit.note_id < 0 || edit.semitones < -24 || edit.semitones > 24 ||
-            (edit.mute_original != 0 && edit.mute_original != 1) ||
-            !trace.edits.emplace(edit.note_id, edit).second) return "Invalid SPC pitch edit";
-    }
+    if (auto err = prepare_edits(trace, edits, count, hold_id, end_clock, silence_held)) return err;
     return run(data, size, frames, trace, mute_mask, out);
+}
+
+const char *studio_spc_stream(const void *data, int32_t size, int32_t start, int32_t end,
+                              const studio_spc_pitch_edit *edits, int32_t count, uint8_t mute_mask,
+                              int32_t hold_id, int64_t end_clock, uint8_t silence_held,
+                              studio_spc_pcm_callback callback, void *context) {
+    if (!callback || start < 0 || end <= start) return "Invalid SPC output window";
+    Trace trace;
+    trace.sink = callback;
+    trace.sink_context = context;
+    trace.capture_start = start;
+    if (auto err = prepare_edits(trace, edits, count, hold_id, end_clock, silence_held)) return err;
+    return run(data, size, end, trace, mute_mask, nullptr);
 }

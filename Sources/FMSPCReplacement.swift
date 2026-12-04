@@ -11,15 +11,44 @@ enum FMSPCReplacement {
                     groups: [StudioFMGroup], excluding: Set<Int> = []) throws -> [Int16] {
         guard let assigned = StudioFMGroup.checkedIDs(groups), assigned.isDisjoint(with: excluding)
         else { throw PlaybackError(message: "Invalid or overlapping Genesis swap groups") }
-        let target = notes.filter { assigned.contains($0.id) }
-        guard target.count == assigned.count else { throw PlaybackError(message: "A Genesis swap no longer matches an SNES note") }
-        let valid = target.filter { ($0.pitch.first?.rate ?? 0) > 0 }
-        guard valid.count == target.count else { throw PlaybackError(message: "Choose SNES notes with a valid starting pitch") }
+        let programs = try Self.programs(notes: notes, shifts: shifts, muteMask: muteMask, groups: groups, limit: Int(seconds*32000))
         let base = try SPCAnalysis.render(source, seconds: seconds, shifts: shifts, muteMask: muteMask,
                                           replace: assigned.union(excluding))
-        guard !target.isEmpty else { return base }
+        guard !programs.isEmpty else { return base }
         var output = base.map(Int32.init)
         let limit = base.count / 2
+        for program in programs {
+            let layer = try renderGMEPCM(program.commands, rate: 32000, frames: limit)
+            for span in program.spans {
+                let end = min(limit, span.upperBound)
+                guard end > span.lowerBound else { continue }
+                for frame in span.lowerBound..<end {
+                    let fade = min(1, Double(end - frame) / 160)
+                    for side in 0..<2 {
+                        let i = frame*2+side
+                        output[i] += Int32((Double(layer[i])*fade*0.7).rounded())
+                    }
+                }
+            }
+        }
+        let peak = output.reduce(Int32(0)) { max($0, abs($1)) }
+        if peak <= Int16.max { return output.map { Int16($0) } }
+        let gain = Double(Int16.max)/Double(peak)
+        return output.map { Int16(clamping: Int((Double($0)*gain).rounded())) }
+    }
+    struct FMVoiceProgram {
+        let commands: Data
+        let spans: [Range<Int>]
+    }
+
+    static func programs(notes: [SPCVoiceNote], shifts: [Int:Int], muteMask: UInt8, groups: [StudioFMGroup],
+                         limit: Int) throws -> [FMVoiceProgram] {
+        guard let assigned = StudioFMGroup.checkedIDs(groups) else { throw PlaybackError(message: "Invalid Genesis swap groups") }
+        let target = notes.filter { assigned.contains($0.id) }
+        guard target.count == assigned.count else { throw PlaybackError(message: "A Genesis swap no longer matches an SNES note") }
+        guard target.allSatisfy({ ($0.pitch.first?.rate ?? 0) > 0 })
+        else { throw PlaybackError(message: "Choose SNES notes with a valid starting pitch") }
+        var result: [FMVoiceProgram] = []
         var patches: [Int:StudioFMGroup] = [:]
         for group in groups { for id in group.ids { patches[id] = group } }
         // One chip-render pass per voice. Note intervals stay on the original
@@ -51,23 +80,13 @@ enum FMSPCReplacement {
             try Task.checkCancellation()
             let song = FMScore(notes: fmNotes, clock: 7_670_453, duration: Int(Double(limit) * 44100 / 32000))
             let commands = try song.audition(channel: 0, edited: fmNotes, bends: bends)
-            let layer = try renderGMEPCM(commands, rate: 32000, frames: limit)
-            for note in lane {
-                let start = Int(note.start / 32)
-                let end = min(limit, Int((note.end+31) / 32))
-                guard end > start else { continue }
-                for frame in start..<end {
-                    let fade = min(1, Double(end - frame) / 160)
-                    for side in 0..<2 {
-                        let i = frame*2+side
-                        output[i] += Int32((Double(layer[i])*fade*0.7).rounded())
-                    }
-                }
-            }
+            let spans = lane.compactMap { note -> Range<Int>? in
+                let start = Int(note.start / 32), end = min(limit, Int((note.end+31) / 32))
+                return end > start ? start..<end : nil
+            }.sorted { $0.lowerBound < $1.lowerBound }
+            result.append(FMVoiceProgram(commands: commands, spans: spans))
         }
-        let peak = output.reduce(Int32(0)) { max($0, abs($1)) }
-        if peak <= Int16.max { return output.map { Int16($0) } }
-        let gain = Double(Int16.max)/Double(peak)
-        return output.map { Int16(clamping: Int((Double($0)*gain).rounded())) }
+        return result
     }
+
 }

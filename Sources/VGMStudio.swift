@@ -45,6 +45,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var editedPreview = false
     private var projectTitle = ""
     private var originalDuration = 0.0
+    private(set) var spcProfile: SPCPlaybackProfile?
 
     private var audio: AVAudioPlayer?
     private var sourceData: Data?
@@ -68,7 +69,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         audio?.pause()
         playing = false
         do {
-            let (result, parsed, editorError, source, restored, title) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, StudioProject?, String) in
+            let (result, parsed, editorError, source, restored, title, profile) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, StudioProject?, String, SPCPlaybackProfile?) in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
@@ -88,12 +89,20 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
                 if isProject {
                     let (project, score) = try StudioProject.openAny(data)
-                    return (try renderWAV(project.source, to: out), score, nil, project.source, project, project.title)
+                    if project.source.starts(with: SPCAnalysis.signature) {
+                        let profile = try SPCPlaybackProfile.read(project.source)
+                        return (try SPCStreamingExport.render(project.source, profile: profile, to: out), nil, nil, project.source, project, project.title, profile)
+                    }
+                    return (try renderWAV(project.source, to: out), score, nil, project.source, project, project.title, nil)
                 }
                 let title = url.deletingPathExtension().lastPathComponent
+                if data.starts(with: SPCAnalysis.signature) {
+                    let profile = try SPCPlaybackProfile.read(data)
+                    return (try SPCStreamingExport.render(data, profile: profile, to: out), nil, nil, data, nil, title, profile)
+                }
                 let result = try renderWAV(data, to: out)
-                do { return (result, try FMScore.parse(data), nil, data, nil, title) }
-                catch { return (result, nil, error.localizedDescription, data, nil, title) }
+                do { return (result, try FMScore.parse(data), nil, data, nil, title, nil) }
+                catch { return (result, nil, error.localizedDescription, data, nil, title, nil) }
             }.value
             do {
                 let next = try AVAudioPlayer(contentsOf: result.url)
@@ -103,6 +112,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 if let output { try? FileManager.default.removeItem(at: output) }
                 live?.pause(); live=nil; liveNotes=nil
                 sourceData=source
+                spcProfile=profile
                 muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
                 layout=restored?.layout ?? StudioLayout()
                 spcShifts=restored?.spcPitch ?? [:]
@@ -119,8 +129,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 voices = result.voices
                 filename = url.lastPathComponent
                 duration = next.duration
-                originalDuration = parsed.map { max(1.0 / 44100, Double($0.duration) / 44100) } ?? next.duration
-                do { live = try LiveAudio(data:source,seconds:originalDuration); live?.setMask(muteMask); liveNotes=parsed?.notes; duration=originalDuration }
+                originalDuration = profile?.seconds ?? parsed.map { max(1.0 / 44100, Double($0.duration) / 44100) } ?? next.duration
+                do { live = try LiveAudio(data:source,seconds:originalDuration,spc:profile); live?.setMask(muteMask); liveNotes=parsed?.notes; duration=originalDuration }
                 catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
                 position = 0
                 importStatus = restored == nil ? "Loaded" : "Project restored"
@@ -130,12 +140,11 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             }
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
-    var hasSPC: Bool { sourceData?.starts(with: SPCAnalysis.signature) == true }
+    var hasSPC: Bool { spcProfile != nil }
     func inspectSPC() async throws -> SPCAnalysis {
-        guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
-        let seconds = duration
+        guard let sourceData, let spcProfile else { throw PlaybackError(message: "Open an SPC file first") }
         return try await Task.detached(priority: .userInitiated) {
-            try SPCAnalysis.analyze(sourceData, seconds: seconds)
+            try SPCAnalysis.analyze(sourceData, seconds: spcProfile.seconds)
         }.value
     }
     func saveSPCProject() async throws -> StudioShare {
@@ -153,23 +162,17 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         return StudioShare(url: url)
     }
     func exportSPCPreview(analysis: SPCAnalysis? = nil) async throws -> StudioShare {
-        guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
-        let seconds = duration, mask = UInt8(truncatingIfNeeded: muteMask), timing = spcTiming
-        let swaps = fmGroups, shifts = spcShifts
+        guard let sourceData, let spcProfile else { throw PlaybackError(message: "Open an SPC file first") }
+        let mask = UInt8(truncatingIfNeeded: muteMask), timing = spcTiming, swaps = fmGroups, shifts = spcShifts
         let url = try await Task.detached(priority: .userInitiated) {
-            let pcm: [Int16]
-            if !timing.isEmpty || !swaps.isEmpty {
-                let snapshot = try analysis ?? SPCAnalysis.analyze(sourceData, seconds: seconds)
-                pcm = try SPCTimingMix.render(source: sourceData, analysis: snapshot, shifts: shifts, edits: timing,
-                                              muteMask: mask, fmGroups: swaps)
-            } else {
-                pcm = try SPCAnalysis.render(sourceData, seconds: seconds, shifts: shifts, muteMask: mask)
-            }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            let url = folder.appendingPathComponent("SNES - Edited Preview.wav")
-            do { try writeSNESWAV(pcm, to: url); return url }
-            catch { try? FileManager.default.removeItem(at: folder); throw error }
+            let url = folder.appendingPathComponent("SNES - Edited.wav")
+            do {
+                _ = try SPCStreamingExport.render(sourceData, profile: spcProfile, to: url, analysis: analysis,
+                                                  shifts: shifts, timing: timing, muteMask: mask, swaps: swaps)
+                return url
+            } catch { try? FileManager.default.removeItem(at: folder); throw error }
         }.value
         return StudioShare(url: url)
     }
@@ -298,7 +301,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy,let sourceData else{return}
         invalidateSeek();live?.pause(); audio?.pause()
         do {
-            let next=try LiveAudio(data:sourceData,seconds:originalDuration)
+            let next=try LiveAudio(data:sourceData,seconds:originalDuration,spc:spcProfile)
             next.setMask(muteMask);try next.seek(position)
             live=next;liveNotes=score?.notes ?? [];duration=originalDuration;editedPreview=false;sync()
         } catch {self.error=error.localizedDescription}
@@ -369,7 +372,7 @@ struct StudioView: View {
                     if player.busy { ProgressView(player.importStatus) }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
-                Section(player.editedPreview ? "Edited arrangement playback" : player.score != nil && player.hasLive ? "Original playback" : "Original playback · up to 60 seconds") {
+                Section(player.editedPreview ? "Edited arrangement playback" : (player.hasSPC || (player.score != nil && player.hasLive)) ? "Original playback" : "Original playback · up to 60 seconds") {
                     HStack {
                         Button { player.toggle() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
                         Spacer()
@@ -378,6 +381,9 @@ struct StudioView: View {
                     if player.duration > 0 {
                         Slider(value: Binding(get: { player.position }, set: { player.seek($0) }), in: 0...player.duration).disabled(player.busy)
                         Text(String(format: "%.1f / %.1f s", player.position, player.duration)).font(.caption).monospacedDigit()
+                    }
+                    if player.spcProfile?.isCapped == true {
+                        Text("This SPC exceeds the five-minute limit.").font(.caption).foregroundStyle(.secondary)
                     }
                     if let url = player.output { ShareLink(item: url) { Label("Export original WAV", systemImage: "square.and.arrow.up") }.disabled(player.busy) }
                 }

@@ -449,3 +449,56 @@ let beforeBend = hz(bentAudio, start: 4000, end: 18000)
 let afterBend = hz(bentAudio, start: 25000, end: 40000)
 require(beforeBend > 100 && abs(afterBend / beforeBend - 2) < 0.06, "FM pitch changes did not update the sounding note")
 print("PASS: SPC-derived FM pitch curves retune sounding notes without retrigger")
+
+var streamedWindow: [Int16] = []
+var largestSPCBlock = 0
+try SPCAnalysis.stream(soundSPC, frames: 715..<5145) { _, pcm in
+    largestSPCBlock = max(largestSPCBlock,pcm.count/2)
+    streamedWindow.append(contentsOf: pcm)
+}
+require(streamedWindow == Array(originalSNES[1430..<10290]) && largestSPCBlock <= 1024, "SPC stream window changed PCM or exceeded its block size")
+
+func longSPCFix() -> Data {
+    var spc = [UInt8](audibleSPC())
+    spc[0x23] = 0x1a // ID666 present
+    spc.replaceSubrange(0xa9..<0xac, with: Array("080".utf8))
+    spc.replaceSubrange(0xac..<0xb0, with: Array("2000".utf8))
+    spc[0x10110] = 60; spc[0x10111] = 100
+    spc[0x10113] = 12; spc[0x10114] = 2; spc[0x10117] = 127
+    // Three nested compact SPC700 CPU loops delay the two real key-ons past 60 seconds.
+    let program: [UInt8] = [0xe8,220,0x8d,210,0xcd,0,0x1d,0xd0,0xfd,0xdc,0xd0,0xf8,0x9c,0xd0,0xf3,
+                            0x8f,0x4c,0xf2,0x8f,3,0xf3,0x2f,0xfe]
+    spc.replaceSubrange(0x300..<(0x300+program.count),with: program)
+    return Data(spc)
+}
+let taggedSPC = longSPCFix()
+let longProfile = try SPCPlaybackProfile.read(taggedSPC)
+require(longProfile.musicFrames == 80*32000 && longProfile.fadeFrames == 2*32000, "Emulator’s ID666 duration or fade misread")
+let longSPCTrace = try SPCAnalysis.analyze(taggedSPC, seconds: longProfile.seconds)
+require(longSPCTrace.notes.count == 2, "Long SPC fixture did not yield two voices")
+let lateVoice0 = longSPCTrace.notes[0], lateVoice1 = longSPCTrace.notes[1]
+let lateOnset = Int(lateVoice0.start/32)
+require(lateOnset > 60*32000 && lateOnset < 80*32000, "SNES voice trace did not reach the tagged song’s late region")
+let longTrim = SPCTimingEdit().updated(lateVoice0,frames:longProfile.frames,move:8000,resize:-16000)
+let lateGroup = StudioFMGroup(ids:[lateVoice1.id],instrument:instrumentB,root:60)
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let longSNESWAV = testDir.appendingPathComponent("late-spc.wav")
+let longSPCResult = try SPCStreamingExport.render(taggedSPC,profile:longProfile,to:longSNESWAV,analysis:longSPCTrace,
+                                                 shifts:[lateVoice0.id:3],timing:[lateVoice0.id:longTrim],swaps:[lateGroup])
+let longSpcSize = try longSNESWAV.resourceValues(forKeys:[.fileSizeKey]).fileSize
+require(longSPCResult.seconds == 82 && longSpcSize == 44+82*32000*4,
+        "Streamed SPC file truncated tagged duration or fade")
+func snesWindow(_ url: URL, _ range: Range<Int>) throws -> [Int16] {
+    let file = try FileHandle(forReadingFrom:url)
+    defer { try? file.close() }
+    try file.seek(toOffset:UInt64(44+range.lowerBound*4))
+    let bytes = try file.read(upToCount:range.count*4) ?? Data()
+    return bytes.withUnsafeBytes { raw in stride(from:0,to:raw.count,by:2).map {
+        Int16(littleEndian:raw.loadUnaligned(fromByteOffset:$0,as:Int16.self))
+    } }
+}
+let streamedLate = try snesWindow(longSNESWAV,(lateOnset+1600)..<(lateOnset+4800))
+let streamedEnd = try snesWindow(longSNESWAV,(longProfile.frames-4)..<longProfile.frames)
+require(rms(streamedLate,0,3000)>20 && streamedEnd.suffix(2).allSatisfy { $0==0 }, "Late SPC edit or metadata ending fade missing")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: 1,024-frame SPC windows, tagged length and fade, late trace and mixed timing/FM edit in an 82-second WAV")

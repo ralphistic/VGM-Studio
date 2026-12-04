@@ -22,6 +22,7 @@ struct SPCSample: Identifiable, Sendable, Equatable {
 
 struct SPCAnalysis: Sendable {
     static let clockRate = 1_024_000.0
+    static let maxFrames = 32_000 * 300
     static let signature = Data("SNES-SPC700 Sound File Data".utf8)
     let notes: [SPCVoiceNote]
     let samples: [SPCSample]
@@ -31,7 +32,7 @@ struct SPCAnalysis: Sendable {
     static func analyze(_ data: Data, seconds: Double) throws -> SPCAnalysis {
         guard data.count >= 0x10180, data.starts(with: signature), seconds.isFinite, seconds > 0
         else { throw PlaybackError(message: "Unsupported SPC snapshot") }
-        let frames = Int32(max(1, min(1_920_000, (seconds * 32000).rounded(.up))))
+        let frames = Int32(max(1, min(Double(maxFrames), (seconds * 32000).rounded(.up))))
         let decoder = SPCTraceDecoder(dsp: Array(data[0x10100..<0x10180]), end: Int64(frames) * 32)
         let status = data.withUnsafeBytes { bytes in
             studio_spc_trace(bytes.baseAddress, Int32(clamping: bytes.count), frames, { context, clock, address, value in
@@ -78,6 +79,39 @@ struct SPCAnalysis: Sendable {
         return samples
     }
 
+    static func stream(_ data: Data, frames: Range<Int>, shifts: [Int:Int] = [:], muteMask: UInt8 = 0,
+                       replace: Set<Int> = [], hold: SPCVoiceNote? = nil, silenceHold: Bool = false,
+                       consume: @escaping (Int, UnsafeBufferPointer<Int16>) throws -> Void) throws {
+        guard data.count >= 0x10180, data.starts(with: signature), !frames.isEmpty,
+              frames.lowerBound >= 0, frames.upperBound <= maxFrames,
+              Set(shifts.keys).union(replace).count <= 100_000,
+              replace.allSatisfy({ (0..<100_000).contains($0) }),
+              shifts.allSatisfy({ (0..<100_000).contains($0.key) && (-24...24).contains($0.value) })
+        else { throw PlaybackError(message: "Invalid SNES render window") }
+        let edits = Set(shifts.keys).union(replace).sorted().map { id in
+            studio_spc_pitch_edit(note_id: Int32(id), semitones: Int32(shifts[id] ?? 0), mute_original: replace.contains(id) ? 1 : 0)
+        }
+        let sink = SPCPCMSink(consume: consume)
+        let status = data.withUnsafeBytes { input in
+            edits.withUnsafeBufferPointer { deltas in
+                studio_spc_stream(input.baseAddress, Int32(clamping: input.count), Int32(frames.lowerBound),
+                                  Int32(frames.upperBound), deltas.baseAddress, Int32(clamping: deltas.count), muteMask,
+                                  Int32(hold?.id ?? -1), hold?.end ?? 0, silenceHold ? 1 : 0,
+                                  { context, first, samples, count in
+                    guard let context else { return 1 }
+                    let sink = Unmanaged<SPCPCMSink>.fromOpaque(context).takeUnretainedValue()
+                    do {
+                        try Task.checkCancellation()
+                        try sink.consume(Int(first), UnsafeBufferPointer(start: samples, count: Int(count)*2))
+                        return 0
+                    } catch { sink.error = error; return 1 }
+                }, Unmanaged.passUnretained(sink).toOpaque())
+            }
+        }
+        if let error = sink.error { throw error }
+        if let status { throw PlaybackError(message: String(cString: status)) }
+    }
+
     private static func readSample(_ index: Int, ram: [UInt8], directory: Int) -> SPCSample? {
         func byte(_ address: Int) -> UInt8 { ram[address & 0xffff] }
         func word(_ address: Int) -> Int { Int(byte(address)) | (Int(byte(address + 1)) << 8) }
@@ -96,6 +130,12 @@ struct SPCAnalysis: Sendable {
         }
         return nil
     }
+}
+
+private final class SPCPCMSink {
+    let consume: (Int, UnsafeBufferPointer<Int16>) throws -> Void
+    var error: Error?
+    init(consume: @escaping (Int, UnsafeBufferPointer<Int16>) throws -> Void) { self.consume = consume }
 }
 
 private final class SPCTraceDecoder {

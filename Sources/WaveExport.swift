@@ -8,7 +8,7 @@ struct RenderResult: Sendable {
     let voices: [String]
     let seconds: Double
 }
-private func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
     var v = value.littleEndian
     withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
 }
@@ -88,21 +88,29 @@ func writeSNESWAV(_ samples: [Int16], to out: URL) throws {
     try wav.write(to: out, options: .atomic)
 }
 
-func renderGMEPCM(_ data: Data, rate: Int32, frames: Int) throws -> [Int16] {
-    guard frames > 0, frames <= 1_920_000 else { throw PlaybackError(message: "Replacement exceeds the preview limit") }
+func renderGMEBlocks(_ data: Data, rate: Int32, frames: Int,
+                     consume: (Int, UnsafeBufferPointer<Int16>) throws -> Void) throws {
+    guard frames > 0, frames <= StudioTimeline.maxFrames else { throw PlaybackError(message: "Replacement exceeds the render limit") }
     var emu: OpaquePointer?
     try data.withUnsafeBytes { bytes in try check(gme_open_data(bytes.baseAddress, bytes.count, &emu, rate)) }
     guard let emu else { throw PlaybackError(message: "Unable to open FM replacement") }
     defer { gme_delete(emu) }
     gme_ignore_silence(emu, 1)
     try check(gme_start_track(emu, 0))
-    var pcm = [Int16](repeating: 0, count: frames * 2)
-    try pcm.withUnsafeMutableBufferPointer { buf in
-        for first in stride(from: 0, to: frames, by: 4096) {
-            try Task.checkCancellation()
-            let count = min(4096, frames - first)
-            try check(gme_play(emu, Int32(count * 2), buf.baseAddress?.advanced(by: first * 2)))
+    var pcm = [Int16](repeating: 0, count: 8192)
+    for first in stride(from: 0, to: frames, by: 4096) {
+        try Task.checkCancellation()
+        let count = min(4096, frames - first)
+        try pcm.withUnsafeMutableBufferPointer { buf in
+            try check(gme_play(emu, Int32(count * 2), buf.baseAddress))
+            try consume(first, UnsafeBufferPointer(start: buf.baseAddress, count: count*2))
         }
     }
+}
+
+func renderGMEPCM(_ data: Data, rate: Int32, frames: Int) throws -> [Int16] {
+    guard frames <= 1_920_000 else { throw PlaybackError(message: "Replacement exceeds the in-memory preview limit") }
+    var pcm: [Int16] = []
+    try renderGMEBlocks(data, rate: rate, frames: frames) { _, samples in pcm.append(contentsOf: samples) }
     return pcm
 }

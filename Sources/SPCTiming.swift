@@ -3,7 +3,7 @@ import Foundation
 /// Frame-native edits on captures from the original DSP. No time stretching or MIDI resynthesis.
 struct SPCTimingEdit: Codable, Equatable, Sendable {
     static let rate = 32_000
-    static let maxFrames = rate * 60
+    static let maxFrames = SPCAnalysis.maxFrames
     static let maxEdits = 8
     static let maxHold = rate / 2
     var offset = 0
