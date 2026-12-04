@@ -167,7 +167,8 @@ let projectEdits = dualEdited.filter { $0.channel == 0 }.map { note -> FMNote in
     changed.patch[16] = (changed.patch[16] + 1) & 255
     return changed
 }
-let session = StudioProject(title: "Boss remix", source: dualSource, notes: projectEdits)
+let customLayout = StudioLayout(order: Array(StudioLayout.lanes.reversed()), height: 1.5, laneHeights: [0: 2])
+let session = StudioProject(title: "Boss remix", source: dualSource, notes: projectEdits, layout: customLayout, muted: [1], soloed: [0])
 let (restoredSession, restoredScore) = try StudioProject.open(session.encode())
 require(restoredSession == session && restoredScore.notes == dualScore.notes, "Project did not restore edits and original source")
 let restoredAudioSource = try restoredScore.arrangement(source: restoredSession.source, edited: restoredSession.notes)
@@ -180,6 +181,10 @@ func rejectsProject(_ project: StudioProject) -> Bool {
     catch { return true }
 }
 require(rejectsProject(StudioProject(title: "bad IDs", source: dualSource, notes: projectEdits + projectEdits)), "Duplicate project IDs accepted")
+let firstFormat = StudioProject(title: "notes only", source: dualSource, notes: projectEdits)
+let (openedFirstFormat, _) = try StudioProject.open(firstFormat.encode())
+require(openedFirstFormat == firstFormat && openedFirstFormat.layout == nil, "Earlier sessions did not restore")
+require(rejectsProject(StudioProject(title: "bad order", source: dualSource, notes: projectEdits, layout: StudioLayout(order: [0,0]))), "Invalid lane order accepted")
 var badPatch = projectEdits[0]
 badPatch.patch = [400]
 require(rejectsProject(StudioProject(title: "bad patch", source: dualSource, notes: [badPatch])), "Invalid FM patch accepted")

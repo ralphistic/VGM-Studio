@@ -1,5 +1,16 @@
 import Foundation
 
+struct StudioLayout: Codable, Equatable {
+    static let lanes = [0,1,2,3,4,5,6,8,9,10,11]
+    var order = StudioLayout.lanes
+    var height = 1.0
+    var laneHeights: [Int:Double] = [:]
+    var valid: Bool {
+        order.sorted() == Self.lanes && (0.5...3).contains(height)
+            && laneHeights.allSatisfy { Self.lanes.contains($0.key) && (0.5...3).contains($0.value) }
+    }
+}
+
 /// Portable, self-contained session. The original command stream stays byte-for-byte intact.
 struct StudioProject: Codable, Equatable {
     static let sourceLimit = 64 * 1024 * 1024
@@ -8,9 +19,13 @@ struct StudioProject: Codable, Equatable {
     let title: String
     let source: Data
     let notes: [FMNote]
+    var layout: StudioLayout?
+    var muted: [Int]?
+    var soloed: [Int]?
 
-    init(title: String, source: Data, notes: [FMNote]) {
+    init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil) {
         self.version = 1; self.title = title; self.source = source; self.notes = notes
+        self.layout = layout; self.muted = muted; self.soloed = soloed
     }
 
     func encode() throws -> Data {
@@ -24,6 +39,9 @@ struct StudioProject: Codable, Equatable {
         let p = try JSONDecoder().decode(Self.self, from: data)
         guard p.version == 1 else { throw PlaybackError(message: "This project was saved by an unsupported version of VGM Studio") }
         guard !p.source.isEmpty, p.source.count <= sourceLimit else { throw PlaybackError(message: "Invalid project source") }
+        guard p.layout?.valid != false, (p.muted ?? []).allSatisfy({ (0..<31).contains($0) }),
+              (p.soloed?.count ?? 0) <= 1, (p.soloed ?? []).allSatisfy({ (0..<31).contains($0) })
+        else { throw PlaybackError(message: "Project contains invalid lane or mix settings") }
         let score = try FMScore.parse(p.source)
         let originals = Dictionary(uniqueKeysWithValues: score.notes.map { ($0.id, $0) })
         var seen = Set<Int>()

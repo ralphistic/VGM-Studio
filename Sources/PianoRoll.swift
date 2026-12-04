@@ -17,9 +17,6 @@ struct PianoRoll: View {
     @State private var tool: RollTool = .move
     @State private var fit = 0
     @State private var follow = true
-    @State private var laneOrder = [0,1,2,3,4,5,6,8,9,10,11]
-    @State private var laneHeight = 1.0
-    @State private var laneHeights: [Int:Double] = [:]
     @State private var heightTrack: Int? = nil
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
@@ -79,17 +76,17 @@ struct PianoRoll: View {
                 HStack {
                     Menu {
                         Button("All lanes"){heightTrack=nil}
-                        ForEach(laneOrder,id:\.self){i in
+                        ForEach(player.layout.order,id:\.self){i in
                             Button(i<6 ? "FM \(i+1)" : i==6 ? "PCM" : "PSG \(i-7)"){heightTrack=i}
                         }
                     } label: {
                         Label(heightTrack.map{$0<6 ? "FM \($0+1)" : $0==6 ? "PCM" : "PSG \($0-7)"} ?? "All lanes",systemImage:"arrow.up.and.down").font(.caption.bold())
                     }.buttonStyle(.bordered)
-                    Slider(value:Binding(get:{heightTrack.map{laneHeights[$0] ?? 1} ?? laneHeight},set:{value in if let i=heightTrack {laneHeights[i]=value}else{laneHeight=value}}),in:0.5...3)
-                    Button("Reset"){laneHeight=1;laneHeights=[:]}.font(.caption)
+                    Slider(value:Binding(get:{heightTrack.map{player.layout.laneHeights[$0] ?? 1} ?? player.layout.height},set:{value in if let i=heightTrack {player.layout.laneHeights[i]=value}else{player.layout.height=value}}),in:0.5...3)
+                    Button("Reset"){player.layout.height=1;player.layout.laneHeights=[:]}.font(.caption)
                 }
             }
-            RollSurface(heightTrack:heightTrack,chooseHeightTrack:{heightTrack=$0},seeking:player.seeking,order:laneOrder,laneHeight:laneHeight,laneHeights:laneHeights,reorder:{from,to in laneOrder=RollMath.reorder(laneOrder,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
+            RollSurface(heightTrack:heightTrack,chooseHeightTrack:{heightTrack=$0},seeking:player.seeking,order:player.layout.order,laneHeight:player.layout.height,laneHeights:player.layout.laneHeights,reorder:{from,to in player.layout.order=RollMath.reorder(player.layout.order,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
                 .clipped()

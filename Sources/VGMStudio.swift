@@ -34,6 +34,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var duration = 0.0
     @Published var score: FMScore?
     @Published var editedNotes: [FMNote] = []
+    @Published var layout = StudioLayout()
     @Published var revision = 0
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
@@ -63,7 +64,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         audio?.pause()
         playing = false
         do {
-            let (result, parsed, editorError, source, restored, title) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, [FMNote]?, String) in
+            let (result, parsed, editorError, source, restored, title) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, StudioProject?, String) in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
@@ -83,7 +84,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
                 if isProject {
                     let (project, score) = try StudioProject.open(data)
-                    return (try renderWAV(project.source, to: out), score, nil, project.source, project.notes, project.title)
+                    return (try renderWAV(project.source, to: out), score, nil, project.source, project, project.title)
                 }
                 let title = url.deletingPathExtension().lastPathComponent
                 let result = try renderWAV(data, to: out)
@@ -97,9 +98,11 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 guard next.prepareToPlay() else { throw PlaybackError(message: "Audio preparation failed") }
                 if let output { try? FileManager.default.removeItem(at: output) }
                 live?.pause(); live=nil; liveNotes=nil
-                sourceData=source; muted=[];soloed=[]
+                sourceData=source
+                muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
+                layout=restored?.layout ?? StudioLayout()
                 score = parsed
-                editedNotes = restored ?? parsed?.notes ?? []
+                editedNotes = restored?.notes ?? parsed?.notes ?? []
                 projectTitle = title
                 revision += 1
                 editorMessage = editorError
@@ -110,7 +113,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 filename = url.lastPathComponent
                 duration = next.duration
                 originalDuration = parsed.map { max(1.0 / 44100, Double($0.duration) / 44100) } ?? next.duration
-                do { live = try LiveAudio(data:source,seconds:originalDuration); liveNotes=parsed?.notes; duration=originalDuration }
+                do { live = try LiveAudio(data:source,seconds:originalDuration); live?.setMask(muteMask); liveNotes=parsed?.notes; duration=originalDuration }
                 catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
                 position = 0
                 importStatus = restored == nil ? "Loaded" : "Project restored"
@@ -123,6 +126,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func prepareExport(project: Bool) async -> StudioShare? {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
+        let settings = layout, muted = self.muted.sorted(), soloed = self.soloed.sorted()
         busy = true; error = nil
         importStatus = project ? "Saving project…" : "Rendering edited WAV…"
         defer { busy = false }
@@ -136,7 +140,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
                     if project {
                         let out = folder.appendingPathComponent(name + ".vgmstudio")
-                        try StudioProject(title: title, source: sourceData, notes: notes).encode().write(to: out, options: .atomic)
+                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed).encode().write(to: out, options: .atomic)
                         return out
                     }
                     let out = folder.appendingPathComponent(name + " - Edited.wav")
