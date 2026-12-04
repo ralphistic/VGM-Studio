@@ -35,10 +35,19 @@ struct BRRReplacementView: View {
                     }
                 }
                 Section("Full arrangement preview") {
-                    Text("The selected Genesis FM notes are replaced in this preview. The rest of the mix stays in place. The swap isn’t saved to the project yet.").font(.caption)
+                    Text("The selected Genesis FM notes are replaced in this preview. The rest of the mix stays in place. Choose Apply to keep this swap when you save the project.").font(.caption)
                     Button("Render and play") { Task { await makePreview() } }.disabled(instrument == nil || busy)
                     if audio != nil { Button("Stop") { audio?.stop() } }
-                    if let result { Button("Share replacement WAV") { share = result } }
+                    if let result {
+                        Button("Share replacement WAV") { share = result }
+                        Button("Apply to arrangement") {
+                            guard let instrument else { return }
+                            let chosen = Set(player.editedNotes.filter { (0..<6).contains($0.channel) && ids.contains($0.id) }.map(\.id))
+                            player.brrAssignment = StudioBRRAssignment(ids: chosen, instrument: instrument)
+                            audio?.stop()
+                            dismiss()
+                        }
+                    }
                     if busy { ProgressView("Rendering replacement…") }
                     if let error { Text(error).foregroundStyle(.red) }
                 }

@@ -36,6 +36,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var editedNotes: [FMNote] = []
     @Published var layout = StudioLayout()
     @Published var spcShifts: [Int:Int] = [:]
+    @Published var brrAssignment: StudioBRRAssignment?
+    @Published var fmAssignment: StudioFMAssignment?
     @Published var revision = 0
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
@@ -103,6 +105,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
                 layout=restored?.layout ?? StudioLayout()
                 spcShifts=restored?.spcPitch ?? [:]
+                brrAssignment=restored?.brrAssignment; fmAssignment=restored?.fmAssignment
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
                 projectTitle = title
@@ -136,7 +139,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func saveSPCProject() async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
-                                    muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts)
+                                    muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts,
+                                    fmAssignment: fmAssignment)
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -165,14 +169,14 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         }.value
         return StudioShare(url: url)
     }
-    func exportBRRReplacement(instrument: BRRInstrument, selected: Set<Int>) async throws -> StudioShare {
+    func exportBRRReplacement(instrument: BRRInstrument, selected: Set<Int>, allowSilent: Bool = false) async throws -> StudioShare {
         guard let sourceData, let score else { throw PlaybackError(message: "Open a Genesis arrangement first") }
         let notes = editedNotes, mask = muteMask
         let chosen = Set(notes.filter { (0..<6).contains($0.channel) && selected.contains($0.id) }.map { $0.id })
-        guard !chosen.isEmpty else { throw PlaybackError(message: "Select at least one Genesis FM note") }
+        guard !chosen.isEmpty, chosen.count <= 512 else { throw PlaybackError(message: "Select 1–512 Genesis FM notes") }
         let url = try await Task.detached(priority: .userInitiated) {
             let clips = try BRRMixClip.replacement(instrument, notes: notes, ids: chosen, muteMask: mask)
-            guard !clips.isEmpty else { throw PlaybackError(message: "Selected notes are muted or have no audible duration") }
+            guard allowSilent || !clips.isEmpty else { throw PlaybackError(message: "Selected notes are muted or have no audible duration") }
             let remaining = notes.filter { !chosen.contains($0.id) }
             let data = try score.arrangement(source: sourceData, edited: remaining)
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -190,6 +194,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
         let settings = layout, muted = self.muted.sorted(), soloed = self.soloed.sorted()
+        let assignment = brrAssignment.map { StudioBRRAssignment(ids: $0.ids.intersection(Set(notes.map(\.id))), instrument: $0.instrument) }
         busy = true; error = nil
         importStatus = project ? "Saving project…" : "Rendering edited WAV…"
         defer { busy = false }
@@ -203,13 +208,17 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
                     if project {
                         let out = folder.appendingPathComponent(name + ".vgmstudio")
-                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed).encode().write(to: out, options: .atomic)
+                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrAssignment: assignment).encode().write(to: out, options: .atomic)
                         return out
                     }
                     let out = folder.appendingPathComponent(name + " - Edited.wav")
-                    let data = try score.arrangement(source: sourceData, edited: notes)
+                    let replaced = assignment?.ids ?? []
+                    let clips = try assignment.map {
+                        try BRRMixClip.replacement($0.instrument, notes: notes, ids: replaced, muteMask: mask)
+                    } ?? []
+                    let data = try score.arrangement(source: sourceData, edited: notes.filter { !replaced.contains($0.id) })
                     let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
-                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true)
+                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
                     return out
                 } catch {
                     try? FileManager.default.removeItem(at: folder)
@@ -225,6 +234,20 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func playArrangement(from time:Double? = nil) async {
         guard !busy, let sourceData else { return }
         let target=time ?? position
+        if let assignment = brrAssignment, !assignment.ids.isDisjoint(with: Set(editedNotes.map(\.id))) {
+            live?.pause(); audio?.pause()
+            busy=true; error=nil; importStatus="Preparing instrument swap…"
+            defer { busy=false }
+            do {
+                let rendered=try await exportBRRReplacement(instrument: assignment.instrument, selected: assignment.ids, allowSilent: true)
+                let next=try AVAudioPlayer(contentsOf: rendered.url)
+                next.currentTime=min(next.duration,max(0,target))
+                guard next.prepareToPlay(), next.play() else { throw PlaybackError(message: "Unable to play the instrument swap") }
+                invalidateSeek();live=nil;liveNotes=nil
+                audio=next;duration=next.duration;editedPreview=true;sync()
+            } catch {self.error=error.localizedDescription;sync()}
+            return
+        }
         if let live, liveNotes == editedNotes {
             do {
                 if let time { try live.seek(time) }

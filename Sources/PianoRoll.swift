@@ -106,6 +106,9 @@ struct PianoRoll: View {
                 Menu("More") {
                     Button("Save editable project") { Task { share = await player.prepareExport(project: true) } }
                     Button("Export edited WAV") { Task { share = await player.prepareExport(project: false) } }
+                    if player.brrAssignment != nil {
+                        Button("Remove SNES instrument swap") { player.stop(); player.brrAssignment = nil }
+                    }
                     Button("Preview SNES instrument swap") { showBRR = true }
                         .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}

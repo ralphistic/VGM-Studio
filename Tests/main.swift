@@ -340,3 +340,13 @@ let reverseMix = try FMSPCReplacement.preview(source: soundSPC, seconds: 0.2, no
 require(reverseMix.count == originalSNES.count && rms(reverseMix, 800, 4800) > 20, "Genesis patch did not sound in SNES preview mix")
 require(abs(hz(reverseMix, start: 800, end: 4800) * 32000 / 44100 - 130.81) < 12, "Reverse replacement incorrect onset pitch")
 print("PASS: Genesis FM replaces a selected SNES note at the expected pitch")
+
+let storedSwap = StudioBRRAssignment(ids: mixIDs, instrument: reusable)
+let portableBRR = StudioProject(title: "Cross-console Genesis", source: dualSource, notes: dualScore.notes, brrAssignment: storedSwap)
+let (reopenedBRR, _) = try StudioProject.open(portableBRR.encode())
+require(reopenedBRR.brrAssignment == storedSwap, "Genesis cross-console assignment did not survive save/reopen")
+let storedFM = StudioFMAssignment(id: 0, instrument: FMInstrument(name: "FM", patch: n.patch), root: 60)
+let portableFM = StudioProject(title: "Cross-console SNES", source: soundSPC, notes: [], spcPitch: [:], fmAssignment: storedFM)
+let (reopenedFM, _) = try StudioProject.openAny(portableFM.encode())
+require(reopenedFM.fmAssignment == storedFM, "SNES cross-console assignment did not survive save/reopen")
+print("PASS: embedded instrument assignments round-trip on both consoles")

@@ -16,9 +16,9 @@ struct SPCInspection: View {
     @State private var rendering = false
     @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
     @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
-    @State private var replacementNote: SPCVoiceNote?
-    @State private var replacementPatch: FMInstrument?
-    @State private var replacementRoot = 60
+    private var replacementNote: SPCVoiceNote? { result?.notes.first { $0.id == player.fmAssignment?.id } }
+    private var replacementPatch: FMInstrument? { player.fmAssignment?.instrument }
+    private var replacementRoot: Int { player.fmAssignment?.root ?? 60 }
     @State private var sampleSaved: String?
 
     private func save(_ sample: SPCSample) {
@@ -95,8 +95,7 @@ struct SPCInspection: View {
                             if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
                             ForEach(patches) { patch in
                                 Button(patch.name) {
-                                    replacementNote = selected
-                                    replacementPatch = patch
+                                    player.fmAssignment = StudioFMAssignment(id: selected.id, instrument: patch, root: replacementRoot)
                                     export = nil; editedAudio?.stop()
                                 }
                             }
@@ -104,11 +103,12 @@ struct SPCInspection: View {
                     }
                     if let replacementPatch {
                         Text("Replacement: " + replacementPatch.name)
-                        Stepper("Sample root MIDI: \(replacementRoot)", value: $replacementRoot, in: 0...127)
-                            .onChange(of: replacementRoot) { _, _ in export = nil; editedAudio?.stop() }.disabled(rendering)
-                        Button("Clear replacement") { replacementNote = nil; self.replacementPatch = nil; export = nil; editedAudio?.stop() }
+                        Stepper("Sample root MIDI: \(replacementRoot)", value: Binding(get: { replacementRoot }, set: { value in
+                            player.fmAssignment?.root = value; export = nil; editedAudio?.stop()
+                        }), in: 0...127).disabled(rendering)
+                        Button("Clear replacement") { player.fmAssignment = nil; export = nil; editedAudio?.stop() }
                             .disabled(rendering)
-                        Text("The FM swap is preview-only. It uses the SNES note’s starting pitch.").font(.caption).foregroundStyle(.secondary)
+                        Text("The FM swap uses the SNES note’s starting pitch and is included in the project and WAV.").font(.caption).foregroundStyle(.secondary)
                     }
                     Button("Play edited preview") { Task { await preview(play: true) } }.disabled((shifts.isEmpty && replacementPatch == nil) || rendering)
                     if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }

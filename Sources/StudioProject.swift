@@ -11,6 +11,18 @@ struct StudioLayout: Codable, Equatable {
     }
 }
 
+struct StudioBRRAssignment: Codable, Equatable {
+    let ids: Set<Int>
+    let instrument: BRRInstrument
+}
+
+struct StudioFMAssignment: Codable, Equatable {
+    let id: Int
+    let instrument: FMInstrument
+    var root: Int
+    var valid: Bool { (0..<100_000).contains(id) && (0...127).contains(root) && instrument.valid }
+}
+
 /// Portable, self-contained session. The original command stream stays byte-for-byte intact.
 struct StudioProject: Codable, Equatable {
     static let sourceLimit = 64 * 1024 * 1024
@@ -23,10 +35,14 @@ struct StudioProject: Codable, Equatable {
     var muted: [Int]?
     var soloed: [Int]?
     var spcPitch: [Int:Int]?
+    var brrAssignment: StudioBRRAssignment?
+    var fmAssignment: StudioFMAssignment?
 
-    init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil, spcPitch: [Int:Int]? = nil) {
+    init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil, spcPitch: [Int:Int]? = nil,
+         brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil) {
         self.version = 1; self.title = title; self.source = source; self.notes = notes
         self.layout = layout; self.muted = muted; self.soloed = soloed; self.spcPitch = spcPitch
+        self.brrAssignment = brrAssignment; self.fmAssignment = fmAssignment
     }
 
     func encode() throws -> Data {
@@ -51,6 +67,7 @@ struct StudioProject: Codable, Equatable {
         else { throw PlaybackError(message: "Project contains invalid lane or mix settings") }
         if let shifts = p.spcPitch {
             guard p.source.count >= 0x10180, p.source.starts(with: SPCAnalysis.signature), p.notes.isEmpty,
+                  p.brrAssignment == nil, p.fmAssignment?.valid != false,
                   shifts.count <= 100_000,
                   shifts.allSatisfy({ (0..<100_000).contains($0.key) && (-24...24).contains($0.value) })
             else { throw PlaybackError(message: "Invalid SNES project or pitch edits") }
@@ -74,6 +91,12 @@ struct StudioProject: Codable, Equatable {
                     : n.patch == original.patch
             else { throw PlaybackError(message: "Project contains invalid note edits") }
         }
+        guard p.fmAssignment == nil,
+              p.brrAssignment.map({ assignment in
+                  assignment.instrument.valid && assignment.ids.count <= 512
+                      && assignment.ids.isSubset(of: Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id)))
+              }) != false
+        else { throw PlaybackError(message: "Invalid cross-console assignment") }
         return (p, score)
     }
 }
