@@ -49,14 +49,15 @@ struct SPCAnalysis: Sendable {
         return SPCAnalysis(notes: notes, samples: samples, seconds: Double(frames)/32000, truncated: decoder.truncated)
     }
 
-    static func render(_ data: Data, seconds: Double, shifts: [Int:Int], muteMask: UInt8 = 0) throws -> [Int16] {
+    static func render(_ data: Data, seconds: Double, shifts: [Int:Int], muteMask: UInt8 = 0, replace: Set<Int> = []) throws -> [Int16] {
         guard data.count >= 0x10180, data.starts(with: signature), seconds.isFinite, seconds > 0,
-              shifts.count <= 100_000,
+              Set(shifts.keys).union(replace).count <= 100_000,
+              replace.allSatisfy({ (0..<100_000).contains($0) }),
               shifts.allSatisfy({ (0..<100_000).contains($0.key) && (-24...24).contains($0.value) })
         else { throw PlaybackError(message: "Invalid SNES preview or pitch edits") }
         let frames = Int32(max(1, min(1_920_000, (seconds * 32000).rounded(.up))))
-        let edits = shifts.sorted { $0.key < $1.key }.map {
-            studio_spc_pitch_edit(note_id: Int32($0.key), semitones: Int32($0.value))
+        let edits = Set(shifts.keys).union(replace).sorted().map { id in
+            studio_spc_pitch_edit(note_id: Int32(id), semitones: Int32(shifts[id] ?? 0), mute_original: replace.contains(id) ? 1 : 0)
         }
         var samples = [Int16](repeating: 0, count: Int(frames) * 2)
         let status = data.withUnsafeBytes { input in

@@ -12,8 +12,10 @@ struct Trace {
     void *context = nullptr;
     int64_t base = 0;
     int64_t last = 0;
-    std::unordered_map<int,int> edits;
+    std::unordered_map<int,studio_spc_pitch_edit> edits;
     int raw[8][2] = {};
+    int volume[8][2] = {};
+    bool replace[8] = {};
     int shift[8] = {};
     int note_id = 0;
 };
@@ -41,6 +43,8 @@ const char *run(const void *data, int32_t size, int32_t frames, Trace &trace, ui
     if (mute_mask) spc->mute_voices(mute_mask);
     const auto bytes = static_cast<const uint8_t*>(data);
     for (int v = 0; v < 8; ++v) {
+        trace.volume[v][0] = bytes[0x10100 + v * 16];
+        trace.volume[v][1] = bytes[0x10101 + v * 16];
         trace.raw[v][0] = bytes[0x10102 + v * 16];
         trace.raw[v][1] = bytes[0x10103 + v * 16];
     }
@@ -63,7 +67,10 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
     if (active->callback) active->callback(active->context, moment, static_cast<uint8_t>(address), data);
     if (active->edits.empty()) return data;
     const int reg = address & 15, voice = address >> 4;
-    if (reg == 2 || reg == 3) {
+    if (reg == 0 || reg == 1) {
+        active->volume[voice][reg] = data;
+        if (active->replace[voice]) return 0;
+    } else if (reg == 2 || reg == 3) {
         active->raw[voice][reg - 2] = data;
         if (active->shift[voice]) {
             const int tuned = write_pitch(dsp, voice);
@@ -72,7 +79,13 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
     } else if (address == 0x4c) {
         for (int v = 0; v < 8; ++v) if (data & (1 << v)) {
             const auto it = active->edits.find(active->note_id++);
-            const int next = it == active->edits.end() ? 0 : it->second;
+            const int next = it == active->edits.end() ? 0 : it->second.semitones;
+            const bool replacement = it != active->edits.end() && it->second.mute_original;
+            if (replacement != active->replace[v]) {
+                active->replace[v] = replacement;
+                dsp->write((v << 4), replacement ? 0 : active->volume[v][0]);
+                dsp->write((v << 4) | 1, replacement ? 0 : active->volume[v][1]);
+            }
             if (next != active->shift[v]) {
                 active->shift[v] = next;
                 write_pitch(dsp, v);
@@ -83,9 +96,10 @@ int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
 }
 
 int studio_spc_dsp_read(int address, int actual) {
-    if (!active || (address & 15) < 2 || (address & 15) > 3) return actual;
-    const int voice = address >> 4;
-    return active->shift[voice] ? active->raw[voice][(address & 15) - 2] : actual;
+    if (!active || (address & 15) > 3) return actual;
+    const int voice = address >> 4, reg = address & 15;
+    if (reg < 2) return active->replace[voice] ? active->volume[voice][reg] : actual;
+    return active->shift[voice] ? active->raw[voice][reg - 2] : actual;
 }
 
 const char *studio_spc_trace(const void *data, int32_t size, int32_t frames,
@@ -104,7 +118,8 @@ const char *studio_spc_render(const void *data, int32_t size, int32_t frames,
     for (int i = 0; i < count; ++i) {
         const auto &edit = edits[i];
         if (edit.note_id < 0 || edit.semitones < -24 || edit.semitones > 24 ||
-            !trace.edits.emplace(edit.note_id, edit.semitones).second) return "Invalid SPC pitch edit";
+            (edit.mute_original != 0 && edit.mute_original != 1) ||
+            !trace.edits.emplace(edit.note_id, edit).second) return "Invalid SPC pitch edit";
     }
     return run(data, size, frames, trace, mute_mask, out);
 }

@@ -87,3 +87,22 @@ func writeSNESWAV(_ samples: [Int16], to out: URL) throws {
     samples.withUnsafeBytes { wav.append(contentsOf: $0) }
     try wav.write(to: out, options: .atomic)
 }
+
+func renderGMEPCM(_ data: Data, rate: Int32, frames: Int) throws -> [Int16] {
+    guard frames > 0, frames <= 1_920_000 else { throw PlaybackError(message: "Replacement exceeds the preview limit") }
+    var emu: OpaquePointer?
+    try data.withUnsafeBytes { bytes in try check(gme_open_data(bytes.baseAddress, bytes.count, &emu, rate)) }
+    guard let emu else { throw PlaybackError(message: "Unable to open FM replacement") }
+    defer { gme_delete(emu) }
+    gme_ignore_silence(emu, 1)
+    try check(gme_start_track(emu, 0))
+    var pcm = [Int16](repeating: 0, count: frames * 2)
+    try pcm.withUnsafeMutableBufferPointer { buf in
+        for first in stride(from: 0, to: frames, by: 4096) {
+            try Task.checkCancellation()
+            let count = min(4096, frames - first)
+            try check(gme_play(emu, Int32(count * 2), buf.baseAddress?.advanced(by: first * 2)))
+        }
+    }
+    return pcm
+}

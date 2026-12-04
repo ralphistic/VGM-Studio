@@ -12,6 +12,7 @@ const char *studio_spc_trace(const void *data, int32_t size, int32_t frames,
 typedef struct studio_spc_pitch_edit {
     int32_t note_id;
     int32_t semitones;
+    int32_t mute_original;
 } studio_spc_pitch_edit;
 /* Renders a separate emulator; untouched voices and original DSP effects still run. */
 const char *studio_spc_render(const void *data, int32_t size, int32_t frames,

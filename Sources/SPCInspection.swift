@@ -15,6 +15,10 @@ struct SPCInspection: View {
     @State private var export: StudioShare?
     @State private var rendering = false
     @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
+    @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
+    @State private var replacementNote: SPCVoiceNote?
+    @State private var replacementPatch: FMInstrument?
+    @State private var replacementRoot = 60
     @State private var sampleSaved: String?
 
     private func save(_ sample: SPCSample) {
@@ -47,7 +51,11 @@ struct SPCInspection: View {
         do {
             let rendered: StudioShare
             if let export { rendered = export }
-            else { rendered = try await player.exportSPCPreview(shifts: shifts); export = rendered }
+            else {
+                rendered = try await player.exportSPCPreview(shifts: shifts, note: replacementNote,
+                                                             instrument: replacementPatch, root: replacementRoot)
+                export = rendered
+            }
             if play {
                 player.stop()
                 editedAudio?.stop()
@@ -81,9 +89,30 @@ struct SPCInspection: View {
                     }
                 }
                 Section("Edited preview") {
-                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled(shifts.isEmpty || rendering)
+                    if let selected, selected.voice == selectedVoice {
+                        let patches = ((try? JSONDecoder().decode([FMInstrument].self, from: savedFM)) ?? []).filter(\.valid)
+                        Menu("Replace selected note with Genesis FM") {
+                            if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
+                            ForEach(patches) { patch in
+                                Button(patch.name) {
+                                    replacementNote = selected
+                                    replacementPatch = patch
+                                    export = nil; editedAudio?.stop()
+                                }
+                            }
+                        }.disabled(rendering)
+                    }
+                    if let replacementPatch {
+                        Text("Replacement: " + replacementPatch.name)
+                        Stepper("Sample root MIDI: \(replacementRoot)", value: $replacementRoot, in: 0...127)
+                            .onChange(of: replacementRoot) { _, _ in export = nil; editedAudio?.stop() }.disabled(rendering)
+                        Button("Clear replacement") { replacementNote = nil; self.replacementPatch = nil; export = nil; editedAudio?.stop() }
+                            .disabled(rendering)
+                        Text("The FM swap is preview-only. It uses the SNES note’s starting pitch.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled((shifts.isEmpty && replacementPatch == nil) || rendering)
                     if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
-                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(shifts.isEmpty || rendering)
+                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled((shifts.isEmpty && replacementPatch == nil) || rendering)
                     Button("Save editable project") {
                         Task {
                             do { share = try await player.saveSPCProject() }
