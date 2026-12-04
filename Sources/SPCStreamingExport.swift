@@ -68,18 +68,19 @@ enum SPCStreamingExport {
 
     static func render(_ source: Data, profile: SPCPlaybackProfile, to out: URL,
                        analysis: SPCAnalysis? = nil, shifts: [Int:Int] = [:], timing: [Int:SPCTimingEdit] = [:],
-                       muteMask: UInt8 = 0, swaps: [StudioFMGroup] = []) throws -> RenderResult {
+                       muteMask: UInt8 = 0, swaps: [StudioFMGroup] = [], soundFont: SoundFontArrangement = .init()) throws -> RenderResult {
         guard profile.frames > 0, profile.frames <= SPCAnalysis.maxFrames, profile.musicFrames >= 0,
               profile.fadeFrames >= 0, timing.count <= SPCTimingEdit.maxEdits,
               timing.allSatisfy({ (0..<100_000).contains($0.key) && $0.value.valid }),
               let swapped = StudioFMGroup.checkedIDs(swaps)
         else { throw PlaybackError(message: "Invalid SNES render settings") }
         let changed = Set(timing.filter { !$0.value.isIdentity }.keys)
-        guard changed.isDisjoint(with: swapped) else {
-            throw PlaybackError(message: "Clear the Genesis swap before retiming that same SNES note")
+        guard changed.isDisjoint(with: swapped.union(soundFont.ids)),
+              swapped.isDisjoint(with: soundFont.ids) else {
+            throw PlaybackError(message: "Clear conflicting instrument swaps or timing edits on the same SNES note")
         }
         let notes: [SPCVoiceNote]
-        if changed.isEmpty && swapped.isEmpty { notes = [] }
+        if changed.isEmpty && swapped.isEmpty && soundFont.groups.isEmpty { notes = [] }
         else if let analysis { notes = analysis.notes }
         else { notes = try SPCAnalysis.analyze(source, seconds: profile.seconds).notes }
         let edited = notes.filter { changed.contains($0.id) }
@@ -103,6 +104,15 @@ enum SPCStreamingExport {
                 }
             }
             layers.append(Layer(file: try FileHandle(forReadingFrom: path), origin: 0, spans: program.spans, sampleBytes: 2, fm: true))
+        }
+
+        let sfLayers = try SPCSoundFont.voices(soundFont, notes: notes, shifts: shifts, muteMask: muteMask,
+                                               frames: profile.frames, scratch: scratch)
+        for (index, voice) in sfLayers.enumerated() {
+            let path = scratch.appendingPathComponent("sf2-\(index)")
+            try voice.pcm.withUnsafeBytes { try Data($0).write(to: path) }
+            layers.append(Layer(file: try FileHandle(forReadingFrom: path), origin: voice.span.lowerBound,
+                                spans: [voice.span], sampleBytes: 2, fm: true))
         }
 
         for note in edited where muteMask & (1 << UInt8(note.voice)) == 0 {
@@ -152,7 +162,7 @@ enum SPCStreamingExport {
         let file = try writer(staged)
         defer { try? file.close() }
         try file.write(contentsOf: header(frames: profile.frames))
-        let replace = changed.union(swapped)
+        let replace = changed.union(swapped).union(soundFont.ids)
         if layers.isEmpty {
             try SPCAnalysis.stream(source, frames: 0..<profile.frames, shifts: shifts, muteMask: muteMask, replace: replace) { first, pcm in
                 if first + pcm.count/2 <= profile.musicFrames || profile.fadeFrames == 0 {

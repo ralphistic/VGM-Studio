@@ -19,8 +19,16 @@ struct SPCInspection: View {
     @State private var dragPreview: SPCRollGrid.Edit?
     @State private var pitchFocus: Int?
     private var timing: [Int:SPCTimingEdit] { player.spcTiming }
-    private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || !player.fmGroups.isEmpty }
+    private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || !player.fmGroups.isEmpty || !player.soundFont.groups.isEmpty }
     private var fmIDs: Set<Int> { player.fmGroups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) } }
+    private var swapIDs: Set<Int> { fmIDs.union(player.soundFont.ids) }
+    @State private var soundFontSelection: SoundFontSelection?
+    private struct SoundFontSelection: Identifiable {
+        let id = UUID()
+        let chosen: Set<Int>
+        let available: Set<Int>
+        let root: Int
+    }
     @State private var scope = SwapScope.note
     @State private var phraseStart: Int?
     @State private var swapRoot = 60
@@ -60,7 +68,7 @@ struct SPCInspection: View {
     }
 
     private func retime(_ note: SPCVoiceNote, move: Int = 0, resize: Int = 0) {
-        guard let result, !fmIDs.contains(note.id) else { return }
+        guard let result, !swapIDs.contains(note.id) else { return }
         let edit = (timing[note.id] ?? SPCTimingEdit()).updated(note, frames: Int(result.seconds * 32000), move: move, resize: resize)
         guard timing[note.id] != nil || edit.isIdentity || timing.count < SPCTimingEdit.maxEdits else {
             issue = "Use up to eight timing edits in this preview."
@@ -77,8 +85,8 @@ struct SPCInspection: View {
         let bounds = (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
         Text(String(format: "Start %.3fs · Length %.3fs", Double(bounds.lowerBound)/32000, Double(bounds.count)/32000))
             .font(.caption.monospacedDigit()).accessibilityIdentifier("spc.timing")
-        if fmIDs.contains(note.id) {
-            Text("Clear this note’s FM swap to edit its timing.").font(.caption).foregroundStyle(.secondary)
+        if swapIDs.contains(note.id) {
+            Text("Clear this note’s instrument swap to edit its timing.").font(.caption).foregroundStyle(.secondary)
         } else {
             HStack {
                 Button("Earlier") { retime(note, move: -800) }.accessibilityLabel("Move 25 milliseconds earlier")
@@ -136,6 +144,10 @@ struct SPCInspection: View {
             BRRInstrumentEditor(instrument: entry, beforePreview: {
                 player.stop(); editedAudio?.stop()
             }, onSave: save)
+        }
+        .sheet(item: $soundFontSelection) { selection in
+            SoundFontSwapView(player: player, ids: selection.chosen, spcIDs: selection.available, root: selection.root,
+                              onApplied: { invalidateSwaps() })
         }
         .onDisappear { editedAudio?.stop() }
         .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil; pitchFocus = nil; dragPreview = nil }
@@ -224,6 +236,12 @@ struct SPCInspection: View {
             return
         }
         player.fmGroups = groups
+        let changed = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+        player.soundFont = player.soundFont.keeping(player.soundFont.ids.subtracting(changed))
+        invalidateSwaps()
+    }
+
+    private func invalidateSwaps() {
         export = nil
         editedAudio?.stop()
         issue = nil
@@ -255,6 +273,23 @@ struct SPCInspection: View {
                 }
             }
         }.disabled(eligible.isEmpty || rendering)
+        Button("Assign SoundFont to \(eligible.count) note(s)") {
+            soundFontSelection = SoundFontSelection(chosen: eligible, available: Set(result.notes.map(\.id)), root: swapRoot)
+        }.disabled(eligible.isEmpty || rendering)
+        let selectedSoundFont = Set(target.map(\.id)).intersection(player.soundFont.ids)
+        if !selectedSoundFont.isEmpty {
+            Button("Clear SoundFont in this selection") {
+                player.soundFont = player.soundFont.keeping(player.soundFont.ids.subtracting(selectedSoundFont))
+                invalidateSwaps()
+            }.disabled(rendering)
+        }
+        if !player.soundFont.groups.isEmpty {
+            Text("SoundFont notes: \(player.soundFont.ids.count)").font(.caption).accessibilityIdentifier("spc.sf2.assignments")
+            Button("Clear all SoundFont swaps", role: .destructive) {
+                player.soundFont = SoundFontArrangement()
+                invalidateSwaps()
+            }.disabled(rendering)
+        }
         if target.count > eligible.count {
             Text("Notes with timing edits or no starting pitch are skipped.").font(.caption).foregroundStyle(.secondary)
         }
@@ -374,7 +409,7 @@ struct SPCInspection: View {
                            frames: Int, origin: Int, shown: Int) {
         let left = CGFloat(SPCRollGrid.labelWidth), width = max(1,size.width-left)
         func x(_ tick: Int) -> CGFloat { left + CGFloat(tick-origin)/CGFloat(shown)*width }
-        let swapped = fmIDs
+        let swapped = swapIDs
         for row in grid.rows {
             let isOctave = row % 12 == 0
             if grid.rowHeight < 1 && !isOctave { continue }
@@ -428,7 +463,7 @@ struct SPCInspection: View {
         let tolerance = Int(10*Double(shown)/max(1,width-SPCRollGrid.labelWidth))
         guard frame >= span.lowerBound-tolerance, frame <= span.upperBound+tolerance else { return false }
         switch axis {
-        case .time: return !fmIDs.contains(selected.id)
+        case .time: return !swapIDs.contains(selected.id)
         case .pitch:
             guard (selected.pitch.first?.rate ?? 0) > 0 else { return false }
             let y = grid.y(paintedPitch(selected,localFrame:min(span.count-1,frame-span.lowerBound)))

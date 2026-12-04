@@ -58,7 +58,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
     var hasArrangementEdits: Bool {
         if let score { return score.notes != editedNotes || !brrGroups.isEmpty || !soundFont.groups.isEmpty }
-        return !spcShifts.isEmpty || !spcTiming.isEmpty || !fmGroups.isEmpty
+        return !spcShifts.isEmpty || !spcTiming.isEmpty || !fmGroups.isEmpty || !soundFont.groups.isEmpty
     }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
     func solo(_ i:Int) { soloed = RollMath.exclusiveSolo(soloed,i); live?.setMask(muteMask) }
@@ -151,7 +151,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
                                     muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts,
-                                    spcTiming: spcTiming, fmGroups: fmGroups)
+                                    spcTiming: spcTiming, fmGroups: fmGroups,
+                                    soundFont: soundFont.groups.isEmpty ? nil : soundFont)
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -164,13 +165,14 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func exportSPCPreview(analysis: SPCAnalysis? = nil) async throws -> StudioShare {
         guard let sourceData, let spcProfile else { throw PlaybackError(message: "Open an SPC file first") }
         let mask = UInt8(truncatingIfNeeded: muteMask), timing = spcTiming, swaps = fmGroups, shifts = spcShifts
+        let sf = soundFont
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             let url = folder.appendingPathComponent("SNES - Edited.wav")
             do {
                 _ = try SPCStreamingExport.render(sourceData, profile: spcProfile, to: url, analysis: analysis,
-                                                  shifts: shifts, timing: timing, muteMask: mask, swaps: swaps)
+                                                  shifts: shifts, timing: timing, muteMask: mask, swaps: swaps, soundFont: sf)
                 return url
             } catch { try? FileManager.default.removeItem(at: folder); throw error }
         }.value
@@ -187,12 +189,19 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     }
     private var activeSoundFont: SoundFontArrangement { soundFont.keeping(availableFMIDs) }
 
-    func applySoundFont(_ entry: SavedSoundFontPreset, selected: Set<Int>) async throws {
-        let available = availableFMIDs, chosen = selected.intersection(available)
-        guard !busy, !chosen.isEmpty else { throw PlaybackError(message: "Select Genesis FM notes first") }
+    func applySoundFont(_ entry: SavedSoundFontPreset, selected: Set<Int>,
+                        spcIDs: Set<Int>? = nil, root: Int? = nil) async throws {
+        let snes = spcIDs != nil
+        let available = spcIDs ?? availableFMIDs
+        var chosen = selected.intersection(available)
+        let timed = Set(spcTiming.keys)
+        if snes { chosen.subtract(timed) }
+        guard !busy, !chosen.isEmpty, snes == hasSPC, snes == (root != nil) else {
+            throw PlaybackError(message: snes ? "Select SNES notes without timing edits" : "Select Genesis FM notes first")
+        }
         busy = true; importStatus = "Loading SoundFont preset…"
         defer { busy = false }
-        let current = activeSoundFont
+        let current = soundFont.keeping(available)
         let bank: EmbeddedSoundFontBank
         if let stored = current.banks.first(where: { $0.id == entry.bankID }) { bank = stored }
         else {
@@ -202,15 +211,20 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 return EmbeddedSoundFontBank(id: entry.bankID, bytes: bytes)
             }.value
         }
-        let updated = current.applying(entry, ids: chosen, bank: bank)
+        let updated = current.applying(entry, ids: chosen, bank: bank, root: root)
         let retainedBRR = StudioBRRAssignment.removing(chosen, from: activeBRRGroups)
-        let brIDs = retainedBRR.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
-        guard updated.validated(available: available, excluding: brIDs) else {
+        let retainedFM = StudioFMGroup.removing(chosen, from: fmGroups)
+        var excluded = retainedBRR.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+        if snes {
+            excluded.formUnion(timed)
+            for group in retainedFM { excluded.formUnion(group.ids) }
+        }
+        guard updated.validated(available: available, excluding: excluded) else {
             throw PlaybackError(message: "Use up to 48 SoundFont notes, 16 presets, and 48 MB of banks per project")
         }
         stop()
         soundFont = updated
-        brrGroups = retainedBRR
+        if snes { fmGroups = retainedFM } else { brrGroups = retainedBRR }
     }
 
     func applyBRRGroups(_ groups: [StudioBRRAssignment]) {

@@ -3,6 +3,9 @@ import SwiftUI
 struct SoundFontSwapView: View {
     @ObservedObject var player: Player
     let ids: Set<Int>
+    var spcIDs: Set<Int>? = nil
+    var root: Int? = nil
+    var onApplied: () -> Void = {}
     @AppStorage("vgm.sf2.presets.v1") private var savedData = Data()
     @Environment(\.dismiss) private var dismiss
     @State private var issue: String?
@@ -21,7 +24,8 @@ struct SoundFontSwapView: View {
                             applying = true
                             Task {
                                 do {
-                                    try await player.applySoundFont(preset, selected: ids)
+                                    try await player.applySoundFont(preset, selected: ids, spcIDs: spcIDs, root: root)
+                                    onApplied()
                                     dismiss()
                                 } catch { issue = error.localizedDescription }
                                 applying = false

@@ -147,9 +147,12 @@ struct StudioProject: Codable, Equatable {
         else { throw PlaybackError(message: "Project contains invalid lane or mix settings") }
         if let shifts = p.spcPitch {
             guard p.source.count >= 0x10180, p.source.starts(with: SPCAnalysis.signature), p.notes.isEmpty,
-                  p.brrAssignment == nil, p.brrGroups == nil, p.soundFont == nil, p.fmAssignment?.valid != false,
+                  p.brrAssignment == nil, p.brrGroups == nil, p.fmAssignment?.valid != false,
                   let fmIDs = StudioFMGroup.checkedIDs(p.resolvedFM),
                   fmIDs.isDisjoint(with: Set((p.spcTiming ?? [:]).keys)),
+                  p.soundFont?.groups.allSatisfy({ $0.root != nil }) != false,
+                  p.soundFont?.validated(available: Set(p.soundFont?.ids.filter { (0..<100_000).contains($0) } ?? []),
+                                         excluding: fmIDs.union((p.spcTiming ?? [:]).keys)) != false,
                   (p.spcTiming?.count ?? 0) <= SPCTimingEdit.maxEdits,
                   (p.spcTiming ?? [:]).allSatisfy({ (0..<100_000).contains($0.key) && $0.value.valid }),
                   shifts.count <= 100_000,
@@ -178,7 +181,8 @@ struct StudioProject: Codable, Equatable {
         let available = Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id))
         guard p.fmAssignment == nil, p.fmGroups == nil, p.spcTiming == nil,
               let brrIDs = StudioBRRAssignment.checkedIDs(p.resolvedBRR, available: available),
-              p.soundFont?.validated(available: available, excluding: brrIDs) != false
+              p.soundFont?.validated(available: available, excluding: brrIDs) != false,
+              p.soundFont?.groups.allSatisfy({ $0.root == nil }) != false
         else { throw PlaybackError(message: "Invalid cross-console assignment") }
         return (p, score)
     }

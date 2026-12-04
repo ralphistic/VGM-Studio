@@ -4,9 +4,13 @@ import Foundation
 /// Offline rendering shared by preset audition and arrangement overlays.
 enum SoundFontSampler {
     static let sampleRate = 44_100
+    struct Tune: Sendable {
+        let frame: Int
+        let cents: Float
+    }
 
     static func render(bankURL: URL, preset: SoundFontPreset, note: UInt8, gate: Int,
-                       tail: Int = 11_025, velocity: UInt8 = 100) throws -> [Int16] {
+                       tail: Int = 11_025, velocity: UInt8 = 100, tuning: [Tune] = []) throws -> [Int16] {
         guard preset.valid, note < 128, velocity > 0, velocity < 128,
               (1...(sampleRate * 20)).contains(gate), (0...sampleRate).contains(tail),
               let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 2),
@@ -54,8 +58,16 @@ enum SoundFontSampler {
                 }
             }
         }
+        var cursor = 0
+        let changes = tuning.filter { (0..<gate).contains($0.frame) && $0.cents.isFinite }
+        sampler.globalTuning = changes.first?.frame == 0 ? changes[0].cents : 0
         sampler.startNote(note, withVelocity: velocity, onChannel: 0)
-        try renderFrames(gate)
+        for change in changes where change.frame >= cursor {
+            try renderFrames(change.frame - cursor)
+            sampler.globalTuning = change.cents
+            cursor = change.frame
+        }
+        try renderFrames(gate - cursor)
         sampler.stopNote(note, onChannel: 0)
         try renderFrames(tail)
         return pcm

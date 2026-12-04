@@ -8,6 +8,7 @@ struct EmbeddedSoundFontBank: Codable, Equatable, Sendable {
 struct SoundFontAssignment: Codable, Equatable, Sendable {
     var ids: Set<Int>
     let preset: SavedSoundFontPreset
+    var root: Int? = nil
 }
 
 /// Assets live inside the project, once per bank, even with multiple assigned presets.
@@ -31,7 +32,7 @@ struct SoundFontArrangement: Codable, Equatable, Sendable {
         }
         var used = Set<Int>()
         for group in groups {
-            guard group.preset.valid, !group.ids.isEmpty, group.ids.isSubset(of: available),
+            guard group.preset.valid, group.root.map({ (0...127).contains($0) }) != false, !group.ids.isEmpty, group.ids.isSubset(of: available),
                   group.ids.isDisjoint(with: excluding), group.ids.isDisjoint(with: used),
                   presets[group.preset.bankID]?.contains(group.preset.preset.id) == true else { return false }
             used.formUnion(group.ids)
@@ -43,19 +44,19 @@ struct SoundFontArrangement: Codable, Equatable, Sendable {
     func keeping(_ available: Set<Int>) -> Self {
         let kept = groups.compactMap { group -> SoundFontAssignment? in
             let ids = group.ids.intersection(available)
-            return ids.isEmpty ? nil : .init(ids: ids, preset: group.preset)
+            return ids.isEmpty ? nil : .init(ids: ids, preset: group.preset, root: group.root)
         }
         let usedBanks = Set(kept.map { $0.preset.bankID })
         return .init(banks: banks.filter { usedBanks.contains($0.id) }, groups: kept)
     }
 
-    func applying(_ preset: SavedSoundFontPreset, ids chosen: Set<Int>, bank: EmbeddedSoundFontBank) -> Self {
+    func applying(_ preset: SavedSoundFontPreset, ids chosen: Set<Int>, bank: EmbeddedSoundFontBank, root: Int? = nil) -> Self {
         guard !chosen.isEmpty, preset.bankID == bank.id else { return self }
         let priorBank = banks.first { $0.id == bank.id } ?? bank
         var next = keeping(ids.subtracting(chosen))
-        if let index = next.groups.firstIndex(where: { $0.preset == preset }) {
+        if let index = next.groups.firstIndex(where: { $0.preset == preset && $0.root == root }) {
             next.groups[index].ids.formUnion(chosen)
-        } else { next.groups.append(.init(ids: chosen, preset: preset)) }
+        } else { next.groups.append(.init(ids: chosen, preset: preset, root: root)) }
         if !next.banks.contains(where: { $0.id == bank.id }) { next.banks.append(priorBank) }
         return next
     }

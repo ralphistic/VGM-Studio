@@ -761,3 +761,38 @@ require(twoTypes != sfAfter && rms(twoTypes, firstFrame, lastFrame) > 100,
         "SoundFont and BRR did not coexist audibly in the arrangement")
 try FileManager.default.removeItem(at: sfDirectory)
 print("PASS: named SoundFont replaces Genesis notes, banks deduplicate, reopening preserves audible WAV, and BRR coexists")
+
+let sfSPCTrace = try SPCAnalysis.analyze(soundSPC, seconds: 0.2)
+let sfSPCNote = sfSPCTrace.notes[0]
+let sfNS = SoundFontArrangement().applying(lowPreset, ids: [sfSPCNote.id], bank: embeddedBank, root: 60)
+let sfNSHigh = SoundFontArrangement().applying(highPreset, ids: [sfSPCNote.id], bank: embeddedBank, root: 60)
+let spcWithSoundFont = StudioProject(title: "Portable SNES SF2", source: soundSPC, notes: [],
+                                    spcPitch: [:], soundFont: sfNS)
+let (spcSoundFontRestored, spcNoGenesisScore) = try StudioProject.openAny(spcWithSoundFont.encode())
+require(spcNoGenesisScore == nil && spcSoundFontRestored.soundFont == sfNS && spcSoundFontRestored.version == 2,
+        "SNES project lost the embedded SoundFont or its key-on tuning")
+let sfNSProfile = SPCPlaybackProfile(musicFrames: 6400, fadeFrames: 0, voices: [], isCapped: false)
+let sfNSDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+try FileManager.default.createDirectory(at: sfNSDir, withIntermediateDirectories: false)
+func snesSfWAV(_ name: String, _ assignment: SoundFontArrangement, mask: UInt8 = 0) throws -> [Int16] {
+    let dst = sfNSDir.appendingPathComponent(name + ".wav")
+    _ = try SPCStreamingExport.render(soundSPC, profile: sfNSProfile, to: dst, analysis: sfSPCTrace,
+                                     muteMask: mask, soundFont: assignment)
+    let data = [UInt8](try Data(contentsOf: dst))
+    require(data.count == 44 + 6400*4 && data[24] == 0 && data[25] == 125, "The SoundFont swap changed the SNES WAV clock")
+    return wavePCM(data)
+}
+let snesSounded = try snesSfWAV("swapped", spcSoundFontRestored.soundFont!)
+let snesHigh = try snesSfWAV("octave", sfNSHigh)
+let snesMuted = try snesSfWAV("mute", sfNS, mask: 1)
+let l = hz(snesSounded, start: 800, end: 5600), h = hz(snesHigh, start: 800, end: 5600)
+require(snesSounded != originalSNES && rms(snesSounded, 800, 5600) > 100 &&
+        rms(snesMuted, 800, 5600) < 2 && l > 0 && abs(h/l - 2) < 0.12,
+        "SNES SoundFont export did not replace the chip voice, distinguish presets, or respect mute")
+let curveTest = try SoundFontSampler.render(bankURL: nativeBankURL, preset: nativePresets[0], note: 60, gate: 12_000,
+                                            tail: 0, tuning: [.init(frame: 6000, cents: 1200)])
+let bendBefore = hz(curveTest, start: 1000,end: 5000), bendAfter = hz(curveTest, start: 7000,end: 11000)
+require(bendBefore > 0 && abs(bendAfter / bendBefore - 2) < 0.17,
+        "SoundFont playback did not follow a captured pitch bend: \(bendBefore) → \(bendAfter)")
+try FileManager.default.removeItem(at: sfNSDir)
+print("PASS: portable SNES SoundFont swaps, native-rate WAV and audible in-note pitch movement")
