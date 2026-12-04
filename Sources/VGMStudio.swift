@@ -359,6 +359,7 @@ struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
     @State private var pickerStatus = "Choose a music file"
+    @State private var pickerURL: URL?
     @State private var forwardedURL: URL?
     @State private var confirmForwarded = false
 
@@ -427,15 +428,18 @@ struct StudioView: View {
                     ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in HStack { Text(name); Spacer(); Button("M") { player.mute(index) }.tint(player.muted.contains(index) ? .orange : .secondary); Button("S") { player.solo(index) }.tint(player.soloed.contains(index) ? .yellow : .secondary) }.buttonStyle(.bordered).disabled(!player.hasLive) }
                 }
             }.navigationTitle("VGM Studio")
-        }.sheet(isPresented: $importing) {
+        }.sheet(isPresented: $importing, onDismiss: {
+            if let url = pickerURL {
+                pickerURL = nil
+                requestOpen(url)
+            }
+        }) {
             MusicDocumentPicker { result in
-                importing = false
                 switch result {
-                case .success(let url):
-                    requestOpen(url)
-                case .failure(let error):
-                    pickerStatus = error.localizedDescription
+                case .success(let url): pickerURL = url
+                case .failure(let error): pickerStatus = error.localizedDescription
                 }
+                importing = false
             }
         }.onReceive(timer) { _ in player.sync() }
         .onOpenURL { url in
