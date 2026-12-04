@@ -83,6 +83,11 @@ enum SPCTimingMix {
                 }
             }
         }
-        return accum.map { Int16(clamping: $0) }
+        // Leave levels unchanged unless added notes would clip; then use one
+        // constant gain on the mix, not a limiter.
+        let peak = accum.reduce(Int32(0)) { max($0, abs($1)) }
+        if peak <= Int16.max { return accum.map { Int16($0) } }
+        let gain = Double(Int16.max) / Double(peak)
+        return accum.map { Int16(clamping: Int((Double($0)*gain).rounded())) }
     }
 }

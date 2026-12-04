@@ -369,7 +369,7 @@ struct StudioView: View {
                     if let score = player.score {
                         NavigationLink("Open arrangement & piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
                     } else if player.hasSPC {
-                        NavigationLink("Inspect SNES voices and samples") { SPCInspection(player: player).id(player.revision) }.disabled(player.busy)
+                        NavigationLink("Open SNES arrangement") { SPCInspection(player: player).id(player.revision) }.disabled(player.busy)
                     } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }
