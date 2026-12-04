@@ -110,81 +110,9 @@ struct SPCInspection: View {
     var body: some View {
         List {
             if let result {
-                Section("DSP trace") {
-                    Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
-                    if result.truncated { Text("Event limit reached; some events are not shown.") }
-                    Text("Tap to select. Drag to move, or use the length controls below. Only looping samples can sustain past their original ending.").font(.caption).foregroundStyle(.secondary)
-                    Picker("Voice", selection: $selectedVoice) {
-                        ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
-                    }
-                    let notes = result.notes.filter { $0.voice == selectedVoice }
-                    if notes.isEmpty { Text("No new key-ons on this voice") }
-                    else { voiceRoll(notes, seconds: result.seconds) }
-                    if let selected, selected.voice == selectedVoice {
-                        HStack {
-                            Text(String(format: "Pitch %+d st", shifts[selected.id] ?? 0)).monospacedDigit()
-                            Spacer()
-                            Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
-                            Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
-                        }.buttonStyle(.borderless).disabled(rendering)
-                        noteTimingControls(selected, frames: Int(result.seconds * 32000))
-                    }
-                }
-                Section("Edited preview") {
-                    if let selected, selected.voice == selectedVoice {
-                        let patches = ((try? JSONDecoder().decode([FMInstrument].self, from: savedFM)) ?? []).filter(\.valid)
-                        Menu("Replace selected note with Genesis FM") {
-                            if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
-                            ForEach(patches) { patch in
-                                Button(patch.name) {
-                                    player.fmAssignment = StudioFMAssignment(id: selected.id, instrument: patch, root: replacementRoot)
-                                    export = nil; editedAudio?.stop()
-                                }
-                            }
-                        }.disabled(rendering || timing[selected.id] != nil)
-                    }
-                    if let replacementPatch {
-                        Text("Replacement: " + replacementPatch.name)
-                        Stepper("Sample root MIDI: \(replacementRoot)", value: Binding(get: { replacementRoot }, set: { value in
-                            player.fmAssignment?.root = value; export = nil; editedAudio?.stop()
-                        }), in: 0...127).disabled(rendering)
-                        Button("Clear replacement") { player.fmAssignment = nil; export = nil; editedAudio?.stop() }
-                            .disabled(rendering)
-                        Text("The FM swap uses the SNES note’s starting pitch and is included in the project and WAV.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
-                    if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
-                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
-                    Button("Save editable project") {
-                        Task {
-                            do { share = try await player.saveSPCProject() }
-                            catch { issue = error.localizedDescription }
-                        }
-                    }.disabled(rendering)
-                    if rendering { ProgressView("Rendering the edited SPC…") }
-                }
-                Section("BRR samples") {
-                    Text("Raw samples from the SPC’s starting memory. Banks loaded later may differ.").font(.caption).foregroundStyle(.secondary)
-                    if result.samples.isEmpty { Text("No complete samples found") }
-                    if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
-                    ForEach(result.samples) { sample in
-                        Menu {
-                            Button("Save instrument") { save(sample) }
-                            Button("Share raw BRR") {
-
-                            do { share = try prepareSample(sample) }
-                            catch { issue = error.localizedDescription }
-                            }
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Label("Sample \(sample.id)", systemImage: "waveform")
-                                let count = (sample.brr.count / 9) * 16
-                                let loop = sample.loopByteOffset.map { "loop starts at sample \($0 / 9 * 16)" } ?? "one-shot"
-                                Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
+                traceSection(result)
+                previewSection
+                sampleSection(result)
             } else if issue == nil {
                 ProgressView("Tracing the SNES sound chip…")
             }
@@ -197,6 +125,90 @@ struct SPCInspection: View {
             guard result == nil, issue == nil else { return }
             do { result = try await player.inspectSPC() }
             catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func traceSection(_ result: SPCAnalysis) -> some View {
+        Section("DSP trace") {
+            Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
+            if result.truncated { Text("Event limit reached; some events are not shown.") }
+            Text("Tap to select. Drag to move, or use the length controls below. Only looping samples can sustain past their original ending.").font(.caption).foregroundStyle(.secondary)
+            Picker("Voice", selection: $selectedVoice) {
+                ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
+            }
+            let notes = result.notes.filter { $0.voice == selectedVoice }
+            if notes.isEmpty { Text("No new key-ons on this voice") }
+            else { voiceRoll(notes, seconds: result.seconds) }
+            if let selected, selected.voice == selectedVoice {
+                HStack {
+                    Text(String(format: "Pitch %+d st", shifts[selected.id] ?? 0)).monospacedDigit()
+                    Spacer()
+                    Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
+                    Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
+                }.buttonStyle(.borderless).disabled(rendering)
+                noteTimingControls(selected, frames: Int(result.seconds * 32000))
+            }
+        }
+    }
+
+    private var previewSection: some View {
+        Section("Edited preview") {
+            if let selected, selected.voice == selectedVoice {
+                let patches = ((try? JSONDecoder().decode([FMInstrument].self, from: savedFM)) ?? []).filter(\.valid)
+                Menu("Replace selected note with Genesis FM") {
+                    if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
+                    ForEach(patches) { patch in
+                        Button(patch.name) {
+                            player.fmAssignment = StudioFMAssignment(id: selected.id, instrument: patch, root: replacementRoot)
+                            export = nil; editedAudio?.stop()
+                        }
+                    }
+                }.disabled(rendering || timing[selected.id] != nil)
+            }
+            if let replacementPatch {
+                Text("Replacement: " + replacementPatch.name)
+                Stepper("Sample root MIDI: \(replacementRoot)", value: Binding(get: { replacementRoot }, set: { value in
+                    player.fmAssignment?.root = value; export = nil; editedAudio?.stop()
+                }), in: 0...127).disabled(rendering)
+                Button("Clear replacement") { player.fmAssignment = nil; export = nil; editedAudio?.stop() }
+                    .disabled(rendering)
+                Text("The FM swap uses the SNES note’s starting pitch and is included in the project and WAV.").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
+            if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
+            Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
+            Button("Save editable project") {
+                Task {
+                    do { share = try await player.saveSPCProject() }
+                    catch { issue = error.localizedDescription }
+                }
+            }.disabled(rendering)
+            if rendering { ProgressView("Rendering the edited SPC…") }
+        }
+    }
+
+    private func sampleSection(_ result: SPCAnalysis) -> some View {
+        Section("BRR samples") {
+            Text("Raw samples from the SPC’s starting memory. Banks loaded later may differ.").font(.caption).foregroundStyle(.secondary)
+            if result.samples.isEmpty { Text("No complete samples found") }
+            if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
+            ForEach(result.samples) { sample in
+                Menu {
+                    Button("Save instrument") { save(sample) }
+                    Button("Share raw BRR") {
+
+                    do { share = try prepareSample(sample) }
+                    catch { issue = error.localizedDescription }
+                    }
+                } label: {
+                    VStack(alignment: .leading) {
+                        Label("Sample \(sample.id)", systemImage: "waveform")
+                        let count = (sample.brr.count / 9) * 16
+                        let loop = sample.loopByteOffset.map { "loop starts at sample \($0 / 9 * 16)" } ?? "one-shot"
+                        Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
     }
 
@@ -237,40 +249,43 @@ struct SPCInspection: View {
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 let tolerance = max(1, Int(8 / width * CGFloat(frames)))
-                Rectangle().fill(.clear).contentShape(Rectangle()).gesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($dragPixels) { event, offset, _ in
-                            guard !rendering, let selected, selected.voice == selectedVoice, player.fmAssignment?.id != selected.id,
-                                  abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
-                            let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
-                            let start = Int(event.startLocation.x / width * CGFloat(frames))
-                            if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
-                                offset = event.translation.width
-                            }
-                        }
-                        .onEnded { event in
-                            guard !rendering else { return }
-                            let start = Int(event.startLocation.x / width * CGFloat(frames))
-                            if abs(event.translation.width) > 4, abs(event.translation.width) > abs(event.translation.height) * 1.5,
-                               let selected, selected.voice == selectedVoice {
-                                let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
-                                if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
-                                    retime(selected, move: Int(event.translation.width / width * CGFloat(frames)))
-                                }
-                                return
-                            }
-                            guard abs(event.translation.height) < 5 else { return }
-                            func span(_ note: SPCVoiceNote) -> Range<Int> {
-                                (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
-                            }
-                            selected = notes.last { span($0).contains(start) }
-                                ?? notes.min { abs(span($0).lowerBound - start) < abs(span($1).lowerBound - start) }
-                        }
-                )
+                Rectangle().fill(.clear).contentShape(Rectangle())
+                    .gesture(timingGesture(notes, frames: frames, width: width, tolerance: tolerance))
             }
         }
         .background(.quaternary)
         .accessibilityLabel("Relative sample pitch over time")
+    }
+
+    private func timingGesture(_ notes: [SPCVoiceNote], frames: Int, width: CGFloat, tolerance: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+        .updating($dragPixels) { event, offset, _ in
+            guard !rendering, let selected, selected.voice == selectedVoice, player.fmAssignment?.id != selected.id,
+                  abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
+            let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
+            let start = Int(event.startLocation.x / width * CGFloat(frames))
+            if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
+                offset = event.translation.width
+            }
+        }
+        .onEnded { event in
+            guard !rendering else { return }
+            let start = Int(event.startLocation.x / width * CGFloat(frames))
+            if abs(event.translation.width) > 4, abs(event.translation.width) > abs(event.translation.height) * 1.5,
+               let selected, selected.voice == selectedVoice {
+                let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
+                if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
+                    retime(selected, move: Int(event.translation.width / width * CGFloat(frames)))
+                }
+                return
+            }
+            guard abs(event.translation.height) < 5 else { return }
+            func span(_ note: SPCVoiceNote) -> Range<Int> {
+                (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
+            }
+            selected = notes.last { span($0).contains(start) }
+                ?? notes.min { abs(span($0).lowerBound - start) < abs(span($1).lowerBound - start) }
+        }
     }
 
     private func prepareSample(_ sample: SPCSample) throws -> StudioShare {
