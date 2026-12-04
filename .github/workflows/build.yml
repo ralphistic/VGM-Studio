@@ -26,10 +26,13 @@ jobs:
       - name: Compile and package
         run: |
           xcodegen generate
-          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/VGMStudio.app Payload/
           test -f Payload/VGMStudio.app/VGMStudio
+          plist=Payload/VGMStudio.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$GITHUB_RUN_NUMBER"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = '1.0.0'
           zip -qry VGMStudio-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
