@@ -265,3 +265,33 @@ require(snes.notes[0].start > 0 && snes.notes[0].end > snes.notes[0].start && sn
 require(snes.notes[0].pitch.map(\.rate) == [0x1234,0x1250], "SPC pitch change lost")
 require(snes.samples.count == 1 && snes.samples[0].id == 2 && snes.samples[0].brr.count == 9 && snes.samples[0].loopByteOffset == 0, "SPC BRR sample or loop extraction incorrect")
 print("PASS: native SPC700 execution, reproducible voice and pitch trace, and original BRR sample extraction")
+
+func audibleSPC() -> Data {
+    var spc = [UInt8](spcFixture())
+    let program: [UInt8] = [0x8f,0x4c,0xf2,0x8f,1,0xf3,0x2f,0xfe]
+    spc.replaceSubrange(0x300..<(0x300 + program.count), with: program)
+    spc[0x10100] = 127; spc[0x10101] = 127
+    spc[0x10103] = 8; spc[0x10104] = 2; spc[0x10107] = 127
+    spc[0x1010c] = 127; spc[0x1011c] = 127
+    spc.replaceSubrange(0x3100..<0x3109, with: [0xa3,0x03,0x56,0x76,0x53,0x0d,0xba,0x9a,0xbd])
+    return Data(spc)
+}
+let soundSPC = audibleSPC()
+let originalSNES = try SPCAnalysis.render(soundSPC, seconds: 0.2, shifts: [:])
+let octaveSNES = try SPCAnalysis.render(soundSPC, seconds: 0.2, shifts: [0:12])
+let unusedSNES = try SPCAnalysis.render(soundSPC, seconds: 0.2, shifts: [42:12])
+let silentSNES = try SPCAnalysis.render(soundSPC, seconds: 0.2, shifts: [0:12], muteMask: 0xff)
+let originalHz = hz(originalSNES, start: 800, end: 5600)
+let octaveHz = hz(octaveSNES, start: 800, end: 5600)
+require(rms(originalSNES, 800, 5600) > 100 && rms(octaveSNES, 800, 5600) > 100, "SNES render silent")
+require(abs(octaveHz/originalHz - 2) < 0.03, "SNES native pitch edit did not yield a doubled fundamental")
+require(originalSNES == unusedSNES, "Unselected SNES note changed")
+require(rms(silentSNES, 800, 5600) < 2, "SNES render ignored mute")
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let snesWAV = testDir.appendingPathComponent("edited-snes.wav")
+try writeSNESWAV(octaveSNES, to: snesWAV)
+let snesWave = [UInt8](try Data(contentsOf: snesWAV))
+require(snesWave.count == 44 + 6400*4 && snesWave[24] == 0 && snesWave[25] == 125, "SNES WAV sample rate or frame count incorrect")
+require(wavePCM(snesWave) == octaveSNES, "SNES WAV does not match rendered output")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: native SNES octave transposition, unselected-note preservation, mute, and 32 kHz edited WAV")

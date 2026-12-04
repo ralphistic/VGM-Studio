@@ -66,3 +66,23 @@ func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int =
     try FileManager.default.moveItem(at: complete, to: out)
     return RenderResult(url: out, voices: voices, seconds: Double(frames) / Double(rate))
 }
+
+func writeSNESWAV(_ samples: [Int16], to out: URL) throws {
+    let byteCount = samples.count * MemoryLayout<Int16>.size
+    guard samples.count.isMultiple(of: 2), byteCount > 0, byteCount <= 7_680_000
+    else { throw PlaybackError(message: "Invalid SNES WAV data") }
+    var wav = Data("RIFF".utf8)
+    appendLE(UInt32(36 + byteCount), to: &wav)
+    wav.append(contentsOf: "WAVEfmt ".utf8)
+    appendLE(UInt32(16), to: &wav)
+    appendLE(UInt16(1), to: &wav)
+    appendLE(UInt16(2), to: &wav)
+    appendLE(UInt32(32_000), to: &wav)
+    appendLE(UInt32(128_000), to: &wav)
+    appendLE(UInt16(4), to: &wav)
+    appendLE(UInt16(16), to: &wav)
+    wav.append(contentsOf: "data".utf8)
+    appendLE(UInt32(byteCount), to: &wav)
+    samples.withUnsafeBytes { wav.append(contentsOf: $0) }
+    try wav.write(to: out, options: .atomic)
+}

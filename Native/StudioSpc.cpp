@@ -2,15 +2,20 @@
 #include "StudioSpcHook.h"
 #include "Snes_Spc.h"
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <unordered_map>
 
 namespace {
 struct Trace {
-    Trace(studio_spc_dsp_callback f, void *ctx) : callback(f), context(ctx) {}
-    studio_spc_dsp_callback callback;
-    void *context;
+    studio_spc_dsp_callback callback = nullptr;
+    void *context = nullptr;
     int64_t base = 0;
     int64_t last = 0;
+    std::unordered_map<int,int> edits;
+    int raw[8][2] = {};
+    int shift[8] = {};
+    int note_id = 0;
 };
 thread_local Trace *active = nullptr;
 struct Scope {
@@ -18,30 +23,88 @@ struct Scope {
     explicit Scope(Trace *trace) : previous(active) { active = trace; }
     ~Scope() { active = previous; }
 };
+int write_pitch(Spc_Dsp *dsp, int voice) {
+    const int low = active->raw[voice][0];
+    const int high = active->raw[voice][1];
+    const int original = low | ((high & 0x3f) << 8);
+    const int tuned = std::min(0x3fff, static_cast<int>(std::lround(original * std::exp2(active->shift[voice] / 12.0))));
+    dsp->write((voice << 4) | 2, tuned & 255);
+    dsp->write((voice << 4) | 3, (tuned >> 8) | (high & 0xc0));
+    return tuned | ((high & 0xc0) << 8);
 }
-
-void studio_spc_dsp_write(int clock, int address, uint8_t data) {
-    if (!active || address < 0 || address > 0x7f) return;
-    const int64_t moment = std::max(active->last, active->base + clock);
-    active->last = moment;
-    active->callback(active->context, moment, static_cast<uint8_t>(address), data);
-}
-
-const char *studio_spc_trace(const void *data, int32_t size, int32_t frames,
-                            studio_spc_dsp_callback callback, void *context) {
-    if (!data || size < 0x10180 || !callback || frames < 1 || frames > 32000 * 60)
+const char *run(const void *data, int32_t size, int32_t frames, Trace &trace, uint8_t mute_mask, int16_t *out) {
+    if (!data || size < 0x10180 || frames < 1 || frames > 32000 * 60)
         return "Invalid SPC trace input";
     std::unique_ptr<Snes_Spc> spc(new Snes_Spc);
     if (auto error = spc->init()) return error;
     if (auto error = spc->load_spc(data, size)) return error;
-    Trace trace{callback, context};
+    if (mute_mask) spc->mute_voices(mute_mask);
+    const auto bytes = static_cast<const uint8_t*>(data);
+    for (int v = 0; v < 8; ++v) {
+        trace.raw[v][0] = bytes[0x10102 + v * 16];
+        trace.raw[v][1] = bytes[0x10103 + v * 16];
+    }
     Scope scope(&trace);
-    short samples[2048];
+    int16_t scratch[2048];
     for (int done = 0; done < frames;) {
         const int count = std::min(frames - done, 1024);
-        if (auto error = spc->play(count * 2, samples)) return error;
+        if (auto error = spc->play(count * 2, out ? out + done * 2 : scratch)) return error;
         done += count;
         trace.base = static_cast<int64_t>(done) * 32;
     }
     return nullptr;
+}
+}
+
+int studio_spc_dsp_write(Spc_Dsp *dsp, int clock, int address, uint8_t data) {
+    if (!active || address < 0 || address > 0x7f) return data;
+    const int64_t moment = std::max(active->last, active->base + clock);
+    active->last = moment;
+    if (active->callback) active->callback(active->context, moment, static_cast<uint8_t>(address), data);
+    if (active->edits.empty()) return data;
+    const int reg = address & 15, voice = address >> 4;
+    if (reg == 2 || reg == 3) {
+        active->raw[voice][reg - 2] = data;
+        if (active->shift[voice]) {
+            const int tuned = write_pitch(dsp, voice);
+            return (tuned >> ((reg - 2) * 8)) & 255;
+        }
+    } else if (address == 0x4c) {
+        for (int v = 0; v < 8; ++v) if (data & (1 << v)) {
+            const auto it = active->edits.find(active->note_id++);
+            const int next = it == active->edits.end() ? 0 : it->second;
+            if (next != active->shift[v]) {
+                active->shift[v] = next;
+                write_pitch(dsp, v);
+            }
+        }
+    }
+    return data;
+}
+
+int studio_spc_dsp_read(int address, int actual) {
+    if (!active || (address & 15) < 2 || (address & 15) > 3) return actual;
+    const int voice = address >> 4;
+    return active->shift[voice] ? active->raw[voice][(address & 15) - 2] : actual;
+}
+
+const char *studio_spc_trace(const void *data, int32_t size, int32_t frames,
+                            studio_spc_dsp_callback callback, void *context) {
+    if (!callback) return "Missing SPC trace callback";
+    Trace trace;
+    trace.callback = callback;
+    trace.context = context;
+    return run(data, size, frames, trace, 0, nullptr);
+}
+
+const char *studio_spc_render(const void *data, int32_t size, int32_t frames,
+                             const studio_spc_pitch_edit *edits, int32_t count, uint8_t mute_mask, int16_t *out) {
+    if (!out || count < 0 || count > 100000 || (count && !edits)) return "Invalid SPC pitch edits";
+    Trace trace;
+    for (int i = 0; i < count; ++i) {
+        const auto &edit = edits[i];
+        if (edit.note_id < 0 || edit.semitones < -24 || edit.semitones > 24 ||
+            !trace.edits.emplace(edit.note_id, edit.semitones).second) return "Invalid SPC pitch edit";
+    }
+    return run(data, size, frames, trace, mute_mask, out);
 }

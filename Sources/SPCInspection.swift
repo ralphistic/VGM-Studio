@@ -1,13 +1,46 @@
 import SwiftUI
 import Foundation
+import AVFoundation
 
-/// Shows captured register-derived events, not yet resynthesized notes.
+/// Chip-derived preview with native pitch edits for captured SNES key-ons.
 struct SPCInspection: View {
     @ObservedObject var player: Player
     @State private var result: SPCAnalysis?
     @State private var issue: String?
     @State private var selectedVoice = 0
     @State private var share: StudioShare?
+    @State private var selected: SPCVoiceNote?
+    @State private var shifts: [Int:Int] = [:]
+    @State private var editedAudio: AVAudioPlayer?
+    @State private var export: StudioShare?
+    @State private var rendering = false
+
+    private func transpose(_ delta: Int) {
+        guard let selected else { return }
+        let shift = min(24, max(-24, (shifts[selected.id] ?? 0) + delta))
+        if shift == 0 { shifts.removeValue(forKey: selected.id) }
+        else { shifts[selected.id] = shift }
+        editedAudio?.stop()
+        export = nil
+    }
+
+    @MainActor private func preview(play: Bool) async {
+        guard !rendering else { return }
+        rendering = true
+        defer { rendering = false }
+        do {
+            let rendered: StudioShare
+            if let export { rendered = export }
+            else { rendered = try await player.exportSPCPreview(shifts: shifts); export = rendered }
+            if play {
+                player.stop()
+                editedAudio?.stop()
+                let audio = try AVAudioPlayer(contentsOf: rendered.url)
+                guard audio.play() else { throw PlaybackError(message: "Unable to play the edited preview") }
+                editedAudio = audio
+            } else { share = rendered }
+        } catch { issue = error.localizedDescription }
+    }
 
     var body: some View {
         List {
@@ -15,13 +48,27 @@ struct SPCInspection: View {
                 Section("DSP trace") {
                     Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
                     if result.truncated { Text("Event limit reached; some events are not shown.") }
-                    Text("Pitches are relative to each sample. The trace is read-only.").font(.caption).foregroundStyle(.secondary)
+                    Text("Tap a note to transpose it. Pitches are relative to each sample.").font(.caption).foregroundStyle(.secondary)
                     Picker("Voice", selection: $selectedVoice) {
                         ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
                     }
                     let notes = result.notes.filter { $0.voice == selectedVoice }
                     if notes.isEmpty { Text("No new key-ons on this voice") }
                     else { voiceRoll(notes, seconds: result.seconds) }
+                    if let selected, selected.voice == selectedVoice {
+                        HStack {
+                            Text(String(format: "%.2fs · %+d st", Double(selected.start) / SPCAnalysis.clockRate, shifts[selected.id] ?? 0)).monospacedDigit()
+                            Spacer()
+                            Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
+                            Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
+                        }.buttonStyle(.borderless).disabled(rendering)
+                    }
+                }
+                Section("Edited preview") {
+                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled(shifts.isEmpty || rendering)
+                    if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
+                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(shifts.isEmpty || rendering)
+                    if rendering { ProgressView("Rendering the edited SPC…") }
                 }
                 Section("BRR samples") {
                     Text("Raw samples from the SPC’s starting memory. Banks loaded later may differ.").font(.caption).foregroundStyle(.secondary)
@@ -47,6 +94,7 @@ struct SPCInspection: View {
         }
         .navigationTitle("SNES voices")
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
+        .onDisappear { editedAudio?.stop() }
         .task {
             guard result == nil, issue == nil else { return }
             do { result = try await player.inspectSPC() }
@@ -55,7 +103,10 @@ struct SPCInspection: View {
     }
 
     private func voiceRoll(_ notes: [SPCVoiceNote], seconds: Double) -> some View {
-        let rateValues = notes.flatMap { $0.pitch.map { $0.rate } }
+        func tuned(_ rate: Int, note: SPCVoiceNote) -> Int {
+            min(0x3fff, Int((Double(rate) * pow(2, Double(shifts[note.id] ?? 0) / 12)).rounded()))
+        }
+        let rateValues = notes.flatMap { note in note.pitch.map { tuned($0.rate, note: note) } }
         let low = log2(Double(max(1, rateValues.min() ?? 1)))
         let high = log2(Double(max(1, rateValues.max() ?? 1)))
         return Canvas { context, size in
@@ -68,15 +119,26 @@ struct SPCInspection: View {
             for note in notes {
                 var path = Path()
                 for (i, point) in note.pitch.enumerated() {
-                    if i == 0 { path.move(to: CGPoint(x: x(point.clock), y: y(point.rate))) }
-                    else { path.addLine(to: CGPoint(x: x(point.clock), y: y(point.rate))) }
+                    if i == 0 { path.move(to: CGPoint(x: x(point.clock), y: y(tuned(point.rate, note: note)))) }
+                    else { path.addLine(to: CGPoint(x: x(point.clock), y: y(tuned(point.rate, note: note)))) }
                 }
-                let last = note.pitch.last?.rate ?? 0
+                let last = tuned(note.pitch.last?.rate ?? 0, note: note)
                 path.addLine(to: CGPoint(x: max(x(note.start) + 1, x(note.end)), y: y(last)))
-                context.stroke(path, with: .color(.teal), lineWidth: 2)
+                context.stroke(path, with: .color(selected?.id == note.id ? .yellow : .teal), lineWidth: selected?.id == note.id ? 3 : 2)
             }
         }
         .frame(height: 100)
+        .overlay {
+            GeometryReader { geometry in
+                Rectangle().fill(.clear).contentShape(Rectangle()).gesture(
+                    DragGesture(minimumDistance: 0).onEnded { event in
+                        let time = Int64(Double(event.location.x / max(1, geometry.size.width)) * seconds * SPCAnalysis.clockRate)
+                        selected = notes.first { $0.start <= time && $0.end >= time }
+                            ?? notes.min { abs($0.start - time) < abs($1.start - time) }
+                    }
+                )
+            }
+        }
         .background(.quaternary)
         .accessibilityLabel("Relative sample pitch over time")
     }

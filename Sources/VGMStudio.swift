@@ -131,6 +131,19 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             try SPCAnalysis.analyze(sourceData, seconds: seconds)
         }.value
     }
+    func exportSPCPreview(shifts: [Int:Int]) async throws -> StudioShare {
+        guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
+        let seconds = duration, mask = UInt8(truncatingIfNeeded: muteMask)
+        let url = try await Task.detached(priority: .userInitiated) {
+            let pcm = try SPCAnalysis.render(sourceData, seconds: seconds, shifts: shifts, muteMask: mask)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let url = folder.appendingPathComponent("SNES - Edited Preview.wav")
+            do { try writeSNESWAV(pcm, to: url); return url }
+            catch { try? FileManager.default.removeItem(at: folder); throw error }
+        }.value
+        return StudioShare(url: url)
+    }
     func prepareExport(project: Bool) async -> StudioShare? {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
