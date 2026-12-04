@@ -27,16 +27,30 @@ enum FMSPCReplacement {
         for voice in 0..<8 where muteMask & (1 << UInt8(voice)) == 0 {
             let lane = target.filter { $0.voice == voice }
             guard !lane.isEmpty else { continue }
+            var bends: [Int:[FMScore.PitchPoint]] = [:]
             let fmNotes: [FMNote] = lane.compactMap { note in
                 guard let patch = patches[note.id], let point = note.pitch.first else { return nil }
                 let start = Int(note.start * 44100 / 1_024_000)
                 let end = max(start + 1, Int(note.end * 44100 / 1_024_000))
-                let pitch = Double(patch.root) + 12 * log2(Double(point.rate) / 4096) + Double(shifts[note.id] ?? 0)
+                func mapped(_ rate: Int) -> Double {
+                    Double(patch.root) + 12 * log2(Double(rate) / 4096) + Double(shifts[note.id] ?? 0)
+                }
+                let pitch = mapped(point.rate)
+                // Paired SPC pitch bytes can arrive separately in the same DSP
+                // frame; use the final rate for that frame, not a transient byte.
+                var points: [FMScore.PitchPoint] = []
+                for next in note.pitch.dropFirst() where next.rate > 0 {
+                    let tick = Int((next.clock/32)*32*44100/1_024_000)
+                    let value = FMScore.PitchPoint(tick: tick, pitch: mapped(next.rate))
+                    if points.last?.tick == tick { points[points.count-1] = value }
+                    else { points.append(value) }
+                }
+                bends[note.id] = points
                 return FMNote(id: note.id, channel: 0, start: start, end: end, pitch: pitch, patch: patch.instrument.patch)
             }
             try Task.checkCancellation()
             let song = FMScore(notes: fmNotes, clock: 7_670_453, duration: Int(Double(limit) * 44100 / 32000))
-            let commands = try song.audition(channel: 0, edited: fmNotes)
+            let commands = try song.audition(channel: 0, edited: fmNotes, bends: bends)
             let layer = try renderGMEPCM(commands, rate: 32000, frames: limit)
             for note in lane {
                 let start = Int(note.start / 32)

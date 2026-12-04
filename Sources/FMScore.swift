@@ -138,9 +138,28 @@ struct FMScore {
         }
         return finishAll()
     }
-    func audition(channel: Int, edited: [FMNote]) throws -> Data {
-        // Rebuild a single FM voice as a standard VGM and use the same GME core.
-        // Static note-start patches; pitch automation is intentionally not reconstructed yet.
+    struct PitchPoint {
+        let tick: Int
+        let pitch: Double
+    }
+
+    private func fmFrequency(_ pitch: Double) throws -> (high: Int, low: Int) {
+        guard pitch.isFinite, (-24.0...160.0).contains(pitch) else { throw PlaybackError(message: "Pitch outside FM range") }
+        let hz = 440 * pow(2, (pitch - 69) / 12)
+        var best = (Double.infinity, 0, 0)
+        for block in 0..<8 {
+            let f = Int((hz * 144 * 1048576 / (Double(clock) * pow(2, Double(block-1)))).rounded())
+            if (1...2047).contains(f) {
+                let err = abs(Double(f) * Double(clock) * pow(2, Double(block-1)) / (144 * 1048576) - hz)
+                if err < best.0 { best = (err, block, f) }
+            }
+        }
+        guard best.0.isFinite else { throw PlaybackError(message: "Pitch outside FM range") }
+        return ((best.1 << 3) | (best.2 >> 8), best.2 & 255)
+    }
+
+    func audition(channel: Int, edited: [FMNote], bends: [Int:[PitchPoint]] = [:]) throws -> Data {
+        // Rebuild one FM voice, optionally with a supplied chip-clock pitch curve.
         var events = [(Int,Int,Int)]()
         var lastEnd = 0
         let selected = edited.filter{$0.channel == channel}.sorted {
@@ -154,21 +173,22 @@ struct FMScore {
             // Last onset wins, including simultaneous onsets. Never mutate edited data.
             guard end > start else { continue }
             lastEnd = end
-            let hz = 440*pow(2,(n.pitch+Double(n.shift)-69)/12)
-            var best = (Double.infinity,0,0)
-            for block in 0..<8 {
-                let f = Int((hz*144*1048576/(Double(clock)*pow(2,Double(block-1)))).rounded())
-                if (1...2047).contains(f) {
-                    let err = abs(Double(f)*Double(clock)*pow(2,Double(block-1))/(144*1048576)-hz)
-                    if err < best.0 { best = (err,block,f) }
-                }
-            }
-            guard best.0.isFinite else { throw PlaybackError(message:"Pitch outside FM range") }
+            let first = try fmFrequency(n.pitch + Double(n.shift))
             var i = 0
             for base in stride(from:0x30,through:0x90,by:16) {
                 for slot in [0,4,8,12] { events.append((start,base+slot,n.patch[i])); i += 1 }
             }
-            events += [(start,0xb0,n.patch[28]),(start,0xb4,n.patch[29]|192),(start,0xa4,(best.1<<3)|(best.2>>8)),(start,0xa0,best.2&255),(start,0x28,240),(end,0x28,0)]
+            events += [(start,0xb0,n.patch[28]),(start,0xb4,n.patch[29]|192),(start,0xa4,first.high),(start,0xa0,first.low),(start,0x28,240)]
+            var last = first
+            for point in bends[n.id] ?? [] where point.tick > start && point.tick < end {
+                let frequency = try fmFrequency(point.pitch + Double(n.shift))
+                if frequency != last {
+                    events.append((point.tick,0xa4,frequency.high))
+                    events.append((point.tick,0xa0,frequency.low))
+                    last = frequency
+                }
+            }
+            events.append((end,0x28,0))
         }
         var bytes = [UInt8](repeating:0,count:64)
         func put(_ p:Int,_ v:Int) { for i in 0..<4 { bytes[p+i] = UInt8(truncatingIfNeeded:v>>(i*8)) } }

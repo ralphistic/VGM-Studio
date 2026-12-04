@@ -440,3 +440,12 @@ let multiGenesis = StudioProject(title: "Several BRR voices", source: dualSource
 let (reopenedMultiGenesis, _) = try StudioProject.open(multiGenesis.encode())
 require(reopenedMultiGenesis.resolvedBRR == bothBRR && reopenedBRR.resolvedBRR == [storedSwap], "Grouped or older Genesis swaps do not restore")
 print("PASS: whole SNES phrase and voice rendering, independent swaps, partial reassignment, and old/new project compatibility")
+
+let bendFixture = FMNote(id: 12345, channel: 0, start: 0, end: 44100, pitch: 60, patch: n.patch)
+let bendScore = FMScore(notes: [bendFixture], clock: 7670453, duration: 44100)
+let bentVGM = try bendScore.audition(channel: 0, edited: [bendFixture], bends: [bendFixture.id:[.init(tick: 22050, pitch: 72)]])
+let bentAudio = try audio(bentVGM)
+let beforeBend = hz(bentAudio, start: 4000, end: 18000)
+let afterBend = hz(bentAudio, start: 25000, end: 40000)
+require(beforeBend > 100 && abs(afterBend / beforeBend - 2) < 0.06, "FM pitch changes did not update the sounding note")
+print("PASS: SPC-derived FM pitch curves retune sounding notes without retrigger")
