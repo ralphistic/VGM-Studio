@@ -123,6 +123,14 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             }
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
+    var hasSPC: Bool { sourceData?.starts(with: SPCAnalysis.signature) == true }
+    func inspectSPC() async throws -> SPCAnalysis {
+        guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
+        let seconds = duration
+        return try await Task.detached(priority: .userInitiated) {
+            try SPCAnalysis.analyze(sourceData, seconds: seconds)
+        }.value
+    }
     func prepareExport(project: Bool) async -> StudioShare? {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
@@ -276,6 +284,8 @@ struct StudioView: View {
                 Section("Note editor") {
                     if let score = player.score {
                         NavigationLink("Open arrangement & piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
+                    } else if player.hasSPC {
+                        NavigationLink("Inspect SNES voices and samples") { SPCInspection(player: player).id(player.revision) }.disabled(player.busy)
                     } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }

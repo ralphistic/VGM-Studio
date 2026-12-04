@@ -239,3 +239,29 @@ let longBytes = try longFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ??
 require(longRender.seconds > 60 && longBytes == 44 + longScore.duration*4, "Long WAV was truncated")
 try FileManager.default.removeItem(at: testDir)
 print("PASS: after-one-minute Genesis edits, arrangement reconstruction and streamed WAV")
+
+func spcFixture() -> Data {
+    var spc = [UInt8](repeating: 0, count: 0x10200)
+    spc.replaceSubrange(0..<35, with: Array("SNES-SPC700 Sound File Data v0.30".utf8) + [0x1a,0x1a])
+    spc[0x24] = 30
+    spc[0x26] = 2  // initial PC = $0200
+    // Execute real SPC700 code: set pitch and sample, key on, change pitch, key off, spin.
+    var program = [UInt8]()
+    func writeDSP(_ address: UInt8, _ data: UInt8) { program += [0x8f,address,0xf2,0x8f,data,0xf3] }
+    writeDSP(2, 0x34); writeDSP(3, 0x12); writeDSP(4, 2)
+    writeDSP(0x4c, 1); writeDSP(2, 0x50); writeDSP(0x5c, 1)
+    program += [0x2f,0xfe]
+    spc.replaceSubrange(0x300..<(0x300 + program.count), with: program)
+    spc[0x1015d] = 0x20
+    spc.replaceSubrange(0x2108..<0x210c, with: [0x00,0x30,0x00,0x30])
+    spc.replaceSubrange(0x3100..<0x3109, with: [0x03,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88])
+    return Data(spc)
+}
+let snes = try SPCAnalysis.analyze(spcFixture(), seconds: 0.1)
+let snesRepeat = try SPCAnalysis.analyze(spcFixture(), seconds: 0.1)
+require(snes.notes == snesRepeat.notes && snes.samples == snesRepeat.samples, "SPC trace not deterministic")
+require(snes.notes.count == 1 && snes.notes[0].voice == 0 && snes.notes[0].source == 2, "SPC key-on or source register lost")
+require(snes.notes[0].start > 0 && snes.notes[0].end > snes.notes[0].start && snes.notes[0].end < 1000, "SPC key timing incorrect")
+require(snes.notes[0].pitch.map(\.rate) == [0x1234,0x1250], "SPC pitch change lost")
+require(snes.samples.count == 1 && snes.samples[0].id == 2 && snes.samples[0].brr.count == 9 && snes.samples[0].loopByteOffset == 0, "SPC BRR sample or loop extraction incorrect")
+print("PASS: native SPC700 execution, reproducible voice and pitch trace, and original BRR sample extraction")
