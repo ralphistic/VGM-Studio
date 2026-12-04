@@ -39,6 +39,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var importStatus = "Ready"
     @Published var editedPreview = false
     private var projectTitle = ""
+    private var originalDuration = 0.0
 
     private var audio: AVAudioPlayer?
     private var sourceData: Data?
@@ -108,7 +109,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 voices = result.voices
                 filename = url.lastPathComponent
                 duration = next.duration
-                do { live = try LiveAudio(data:source,seconds:next.duration); liveNotes=parsed?.notes }
+                originalDuration = parsed.map { max(1.0 / 44100, Double($0.duration) / 44100) } ?? next.duration
+                do { live = try LiveAudio(data:source,seconds:originalDuration); liveNotes=parsed?.notes; duration=originalDuration }
                 catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
                 position = 0
                 importStatus = restored == nil ? "Loaded" : "Project restored"
@@ -139,8 +141,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     }
                     let out = folder.appendingPathComponent(name + " - Edited.wav")
                     let data = try score.arrangement(source: sourceData, edited: notes)
-                    let lastEdit = notes.map { $0.end + $0.offset + $0.resize }.max() ?? 0
-                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: max(score.duration, lastEdit), exactLength: true)
+                    let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
+                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true)
                     return out
                 } catch {
                     try? FileManager.default.removeItem(at: folder)
@@ -164,9 +166,10 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             } catch {self.error=error.localizedDescription}
             return
         }
-        invalidateSeek();busy=true;error=nil;live?.pause();audio?.pause();sync()
+        invalidateSeek();busy=true;error=nil;importStatus="Preparing arrangement…";live?.pause();audio?.pause();sync()
         defer{busy=false}
-        let notes=editedNotes, parsed=score, seconds=duration
+        let notes=editedNotes, parsed=score
+        let seconds=parsed.map { Double(StudioTimeline.editedLength(original: $0.duration, notes: notes)) / 44100 } ?? originalDuration
         do {
             let data=try await Task.detached(priority:.userInitiated) {
                 if let parsed {return try parsed.arrangement(source:sourceData,edited:notes)}
@@ -175,7 +178,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             let next=try LiveAudio(data:data,seconds:seconds)
             next.setMask(muteMask)
             try next.seek(target);try next.play()
-            live=next;liveNotes=notes;editedPreview=parsed?.notes != notes
+            live=next;liveNotes=notes;duration=seconds;editedPreview=parsed?.notes != notes
             sync()
         } catch {self.error=error.localizedDescription}
     }
@@ -183,9 +186,9 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy,let sourceData else{return}
         invalidateSeek();live?.pause(); audio?.pause()
         do {
-            let next=try LiveAudio(data:sourceData,seconds:duration)
+            let next=try LiveAudio(data:sourceData,seconds:originalDuration)
             next.setMask(muteMask);try next.seek(position)
-            live=next;liveNotes=score?.notes ?? [];editedPreview=false;sync()
+            live=next;liveNotes=score?.notes ?? [];duration=originalDuration;editedPreview=false;sync()
         } catch {self.error=error.localizedDescription}
     }
     func toggle() {
@@ -254,7 +257,7 @@ struct StudioView: View {
                     if player.busy { ProgressView(player.importStatus) }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
-                Section(player.editedPreview ? "Edited arrangement playback" : "Original playback · up to 60 seconds") {
+                Section(player.editedPreview ? "Edited arrangement playback" : player.score != nil && player.hasLive ? "Original playback" : "Original playback · up to 60 seconds") {
                     HStack {
                         Button { player.toggle() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
                         Spacer()

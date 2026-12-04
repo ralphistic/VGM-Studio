@@ -27,9 +27,13 @@ func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int =
         gme_voice_name(emu, index).map { String(cString: $0) } ?? "Channel \(index + 1)"
     }
     gme_mute_voices(emu, muteMask)
-    var pcm = Data()
-    let maxFrames = min(Int(rate) * 60, max(1, frameLimit))
-    pcm.reserveCapacity(maxFrames * 4)
+    let maxFrames = min(StudioTimeline.maxFrames, max(1, frameLimit))
+    let complete = out.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".partial")
+    defer { try? FileManager.default.removeItem(at: complete) }
+    try Data(repeating: 0, count: 44).write(to: complete)
+    let file = try FileHandle(forWritingTo: complete)
+    defer { try? file.close() }
+    try file.seek(toOffset: 44)
     var samples = [Int16](repeating: 0, count: 8192)
     var frames = 0
     while frames < maxFrames && (exactLength || gme_track_ended(emu) == 0) {
@@ -38,12 +42,14 @@ func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int =
         try samples.withUnsafeMutableBufferPointer { buf in
             try check(gme_play(emu, Int32(count * 2), buf.baseAddress))
         }
-        samples.withUnsafeBytes { pcm.append(contentsOf: $0.prefix(count * 4)) }
+        let pcm = samples.withUnsafeBytes { Data($0.prefix(count * 4)) }
+        try file.write(contentsOf: pcm)
         frames += count
     }
     guard frames > 0 else { throw PlaybackError(message: "No audio decoded") }
+    let pcmBytes = frames * 4
     var wav = Data("RIFF".utf8)
-    appendLE(UInt32(36 + pcm.count), to: &wav)
+    appendLE(UInt32(36 + pcmBytes), to: &wav)
     wav.append(contentsOf: "WAVEfmt ".utf8)
     appendLE(UInt32(16), to: &wav)
     appendLE(UInt16(1), to: &wav)
@@ -53,8 +59,10 @@ func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int =
     appendLE(UInt16(4), to: &wav)
     appendLE(UInt16(16), to: &wav)
     wav.append(contentsOf: "data".utf8)
-    appendLE(UInt32(pcm.count), to: &wav)
-    wav.append(pcm)
-    try wav.write(to: out, options: .atomic)
+    appendLE(UInt32(pcmBytes), to: &wav)
+    try file.seek(toOffset: 0)
+    try file.write(contentsOf: wav)
+    try file.close()
+    try FileManager.default.moveItem(at: complete, to: out)
     return RenderResult(url: out, voices: voices, seconds: Double(frames) / Double(rate))
 }

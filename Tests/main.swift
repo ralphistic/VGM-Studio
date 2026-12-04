@@ -203,7 +203,34 @@ func wavePCM(_ bytes: [UInt8]) -> [Int16] {
 require(rms(wavePCM(wave), 54000, 65000) > 20, "Edited audio is silent")
 let mutedFile = testDir.appendingPathComponent("muted.wav")
 _ = try renderWAV(restoredAudioSource, to: mutedFile, muteMask: Int32.max, frameLimit: partialFrames, exactLength: true)
-let quiet = wavePCM([UInt8](try Data(contentsOf: mutedFile)))
-require(rms(quiet, 54000, 65000) < 5, "WAV export ignored mute")
+let exportedQuiet = wavePCM([UInt8](try Data(contentsOf: mutedFile)))
+require(rms(exportedQuiet, 54000, 65000) < 5, "WAV export ignored mute")
 try FileManager.default.removeItem(at: testDir)
 print("PASS: portable source and edit round-trip, malformed project rejection, audible edited WAV and mix export")
+
+// A legal lead-in of 61 seconds must not truncate notes or WAV data.
+var lateSource = [UInt8](dualSource)
+var leadIn = [UInt8]()
+var remainingLead = 61 * 44100
+while remainingLead > 0 {
+    let count = min(65535, remainingLead)
+    leadIn += [0x61, UInt8(truncatingIfNeeded: count), UInt8(count >> 8)]
+    remainingLead -= count
+}
+lateSource.insert(contentsOf: leadIn, at: 64)
+for i in 0..<4 { lateSource[4+i] = UInt8(truncatingIfNeeded: (lateSource.count-4)>>(8*i)) }
+let later = Data(lateSource)
+let longScore = try FMScore.parse(later)
+require(longScore.notes.count == 2 && longScore.notes.first?.start == 62 * 44100, "Notes after one minute were lost")
+let longNotes = RollMath.transform(longScore.notes, ids: [longScore.notes[0].id], dt: 100, dp: 1, resize: 0)
+require(longNotes[0].offset == 100, "After-one-minute notes cannot be moved right")
+let longArrangement = try longScore.arrangement(source: later, edited: longNotes)
+let longOutput = try FMScore.parse(longArrangement)
+require(longOutput.notes.first { $0.channel == longNotes[0].channel }?.start == 62*44100+100, "Late edit missing from rebuilt stream")
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let longFile = testDir.appendingPathComponent("long.wav")
+let longRender = try renderWAV(longArrangement, to: longFile, frameLimit: longScore.duration, exactLength: true)
+let longBytes = try longFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+require(longRender.seconds > 60 && longBytes == 44 + longScore.duration*4, "Long WAV was truncated")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: after-one-minute Genesis edits, arrangement reconstruction and streamed WAV")

@@ -1,6 +1,14 @@
 import Foundation
 
-// Strict first editing subset: Genesis VGM, one YM2612 channel at a time.
+enum StudioTimeline {
+    static let sampleRate = 44_100
+    static let maxFrames = sampleRate * 60 * 20
+    static func editedLength(original: Int, notes: [FMNote]) -> Int {
+        min(maxFrames, max(original, notes.map { $0.end + $0.offset + $0.resize }.max() ?? 0))
+    }
+}
+
+// Editable Genesis VGM events; music outside this command subset remains playback-only.
 struct FMNote: Identifiable, Codable, Equatable {
     let id: Int
     let channel: Int
@@ -72,7 +80,7 @@ struct FMScore {
             closePCM()
             return FMScore(notes:notes.sorted{$0.start == $1.start ? $0.id<$1.id:$0.start<$1.start},clock:clock,duration:t,psgClock:max(1,psgClock))
         }
-        while p < end && t < 44100*60 {
+        while p < end && t < StudioTimeline.maxFrames {
             let op = try take()
             switch op {
             case 0x66:
@@ -125,7 +133,9 @@ struct FMScore {
             default: throw fail(String(format:"Unsupported editor command %02X",op))
             }
         }
-        t = min(t,44100*60)
+        guard t <= StudioTimeline.maxFrames, p == end || (p < end && b[p] == 0x66) else {
+            throw fail("Arrangement exceeds the 20-minute editor limit")
+        }
         return finishAll()
     }
     func audition(channel: Int, edited: [FMNote]) throws -> Data {
@@ -139,8 +149,8 @@ struct FMScore {
         }
         for (index,n) in selected.enumerated() {
             let start = max(0,n.start+n.offset)
-            let next = index+1 < selected.count ? max(0,selected[index+1].start+selected[index+1].offset) : 44100*60
-            let end = min(next, min(44100*60,max(start+1,n.end+n.offset+n.resize)))
+            let next = index+1 < selected.count ? max(0,selected[index+1].start+selected[index+1].offset) : StudioTimeline.maxFrames
+            let end = min(next, min(StudioTimeline.maxFrames,max(start+1,n.end+n.offset+n.resize)))
             // Last onset wins, including simultaneous onsets. Never mutate edited data.
             guard end > start else { continue }
             lastEnd = end
@@ -166,7 +176,7 @@ struct FMScore {
         var t = 0
         func wait(_ until:Int) { while t < until { let n = min(65535,until-t); bytes += [0x61,UInt8(n&255),UInt8(n>>8)]; t += n } }
         for (tick,r,v) in events { wait(tick); bytes += [0x52,UInt8(r),UInt8(v)] }
-        wait(min(44100*60,max(lastEnd+4410,duration))); bytes.append(0x66)
+        wait(min(StudioTimeline.maxFrames,max(lastEnd+4410,duration))); bytes.append(0x66)
         put(24,t); put(4,bytes.count-4)
         return Data(bytes)
     }
@@ -208,7 +218,7 @@ extension FMScore {
             for (i,n) in clips.enumerated() {
                 let start=max(0,n.start+n.offset)
                 let natural=max(1,n.end-n.start+n.resize)
-                let end=min(2646000,min(start+natural,i+1<clips.count ? clips[i+1].start+clips[i+1].offset:2646000))
+                let end=min(StudioTimeline.maxFrames,min(start+natural,i+1<clips.count ? clips[i+1].start+clips[i+1].offset:StudioTimeline.maxFrames))
                 guard end>start else {continue}
                 replacements.append((start,[0x52,0x2b,128]))
                 let ratio=Double(natural)/Double(max(1,n.end-n.start))
@@ -224,7 +234,7 @@ extension FMScore {
             let ns=edited.filter{$0.channel==c}.sorted{$0.start+$0.offset<$1.start+$1.offset}
             for (i,n) in ns.enumerated() {
                 let start=max(0,n.start+n.offset)
-                let end=min(2646000,min(max(start+1,n.end+n.offset+n.resize),i+1<ns.count ? ns[i+1].start+ns[i+1].offset:2646000))
+                let end=min(StudioTimeline.maxFrames,min(max(start+1,n.end+n.offset+n.resize),i+1<ns.count ? ns[i+1].start+ns[i+1].offset:StudioTimeline.maxFrames))
                 guard end>start,n.patch.count>=2 else{continue}
                 let period=ch==3 ? n.patch[0]:min(1023,max(1,Int((Double(n.patch[0])*pow(2,-Double(n.shift)/12)).rounded())))
                 let latch=0x80|(ch<<5)
@@ -254,7 +264,7 @@ extension FMScore {
             guard n>=0,n<=end-p else {throw PlaybackError(message:"Truncated VGM arrangement")}
             defer{p+=n};return Array(b[p..<p+n])
         }
-        let limit=44100*60
+        let limit=StudioTimeline.maxFrames
         while p<end && time<limit {
             let op=try take(1)[0]
             if op==0x66 {break}

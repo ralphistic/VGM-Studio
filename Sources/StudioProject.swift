@@ -27,13 +27,14 @@ struct StudioProject: Codable, Equatable {
         let score = try FMScore.parse(p.source)
         let originals = Dictionary(uniqueKeysWithValues: score.notes.map { ($0.id, $0) })
         var seen = Set<Int>()
+        let maxFrames = StudioTimeline.maxFrames
         for n in p.notes {
             guard seen.insert(n.id).inserted, let original = originals[n.id],
                   n.channel == original.channel, n.start == original.start,
                   n.end == original.end, n.pitch == original.pitch,
                   (-127...127).contains(n.shift),
-                  (-2_646_000...2_646_000).contains(n.offset),
-                  (-2_646_000...2_646_000).contains(n.resize),
+                  (-maxFrames...maxFrames).contains(n.offset),
+                  (-maxFrames...maxFrames).contains(n.resize),
                   n.start + n.offset >= 0,
                   n.end - n.start + n.resize > 0,
                   (0..<6).contains(n.channel)
