@@ -160,3 +160,50 @@ let step=RollMath.semitoneHeight(range,height:120)
 require(abs(RollMath.pitchY(60,range:range,height:120)-RollMath.pitchY(61,range:range,height:120)-step)<0.001,"Semitone grid geometry")
 require(RollMath.pitchDelta(-step,step:step)==1 && RollMath.pitchDelta(step,step:step)==(-1),"Vertical snap")
 print("PASS: FM extraction, bitfields, assignment, JSON, encoded patch, audible attenuation, semitone snapping")
+
+// Exercise the same project reader and WAV export used by the iPhone interface.
+let projectEdits = dualEdited.filter { $0.channel == 0 }.map { note -> FMNote in
+    var changed = note
+    changed.patch[16] = (changed.patch[16] + 1) & 255
+    return changed
+}
+let session = StudioProject(title: "Boss remix", source: dualSource, notes: projectEdits)
+let (restoredSession, restoredScore) = try StudioProject.open(session.encode())
+require(restoredSession == session && restoredScore.notes == dualScore.notes, "Project did not restore edits and original source")
+let restoredAudioSource = try restoredScore.arrangement(source: restoredSession.source, edited: restoredSession.notes)
+let restoredEditedScore = try FMScore.parse(restoredAudioSource)
+require(restoredEditedScore.notes.count == 1 && restoredEditedScore.notes.first?.start == 48510, "Saved deletion or note move did not survive")
+require(restoredEditedScore.notes.first?.patch[16] == projectEdits.first?.patch[16], "Saved FM instrument edit did not survive")
+
+func rejectsProject(_ project: StudioProject) -> Bool {
+    do { _ = try StudioProject.open(project.encode()); return false }
+    catch { return true }
+}
+require(rejectsProject(StudioProject(title: "bad IDs", source: dualSource, notes: projectEdits + projectEdits)), "Duplicate project IDs accepted")
+var badPatch = projectEdits[0]
+badPatch.patch = [400]
+require(rejectsProject(StudioProject(title: "bad patch", source: dualSource, notes: [badPatch])), "Invalid FM patch accepted")
+var badTiming = projectEdits[0]
+badTiming.offset = Int.max
+require(rejectsProject(StudioProject(title: "bad timing", source: dualSource, notes: [badTiming])), "Overflowing timing was accepted")
+
+let testDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let testWAV = testDir.appendingPathComponent("edited.wav")
+let partialFrames = 88200
+let exported = try renderWAV(restoredAudioSource, to: testWAV, frameLimit: partialFrames, exactLength: true)
+let wave = [UInt8](try Data(contentsOf: exported.url))
+require(String(decoding: wave[0..<4], as: UTF8.self) == "RIFF" && String(decoding: wave[8..<12], as: UTF8.self) == "WAVE", "Edited export has invalid WAV header")
+require(wave.count == 44 + partialFrames*4 && exported.seconds == 2, "Edited WAV frame count is wrong")
+func wavePCM(_ bytes: [UInt8]) -> [Int16] {
+    stride(from: 44, to: bytes.count, by: 2).map { i in
+        Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i+1]) << 8))
+    }
+}
+require(rms(wavePCM(wave), 54000, 65000) > 20, "Edited audio is silent")
+let mutedFile = testDir.appendingPathComponent("muted.wav")
+_ = try renderWAV(restoredAudioSource, to: mutedFile, muteMask: Int32.max, frameLimit: partialFrames, exactLength: true)
+let quiet = wavePCM([UInt8](try Data(contentsOf: mutedFile)))
+require(rms(quiet, 54000, 65000) < 5, "WAV export ignored mute")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: portable source and edit round-trip, malformed project rejection, audible edited WAV and mix export")

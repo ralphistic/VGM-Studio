@@ -1,2 +1,7 @@
 # VGM Studio
-Native iOS editor, vertical-slice first. Original VGM/VGZ/SPC playback uses pinned Game Music Emu. Phase 1 starts with file import, channel listing, transport and bounded WAV export. macOS GitHub Actions builds unsigned IPA for Feather. No Windows dependency. Do not bundle personal music fixtures. Fidelity work is separate from app delivery.
+
+Native iPhone editor and player. Game Music Emu handles VGM, VGZ and SPC playback. The editor currently works on supported uncompressed Genesis VGM commands and exposes FM, DAC/PCM and PSG lanes. SNES SPC is playback-only.
+
+On iPhone, use **Open music or project** and open **Arrangement & Piano Roll**. Select an FM note and tap **FM** to extract, edit, save or apply instruments. In **More**, choose **Save editable project** to share a portable `.vgmstudio` file that embeds the original music and your note/instrument edits. Use the same Open button to reopen it. **Export edited WAV** renders the arrangement and current mute/solo mix without altering the original music. The current preview/editor window is capped at 60 seconds.
+
+GitHub Actions runs the host audio/project regression suite and packages an unsigned iPhone IPA for Feather. Use bundle identifier `com.ralphistic.vgmstudio`. Do not commit personal music fixtures.

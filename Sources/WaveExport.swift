@@ -1,0 +1,60 @@
+import Foundation
+
+private func check(_ error: UnsafePointer<CChar>?) throws {
+    if let error { throw PlaybackError(message: String(cString: error)) }
+}
+struct RenderResult: Sendable {
+    let url: URL
+    let voices: [String]
+    let seconds: Double
+}
+private func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+    var v = value.littleEndian
+    withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+}
+func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int = 44100 * 60, exactLength: Bool = false) throws -> RenderResult {
+    guard !data.isEmpty, data.count <= StudioProject.sourceLimit else { throw PlaybackError(message: "Empty or oversized music file") }
+    let rate: Int32 = 44100
+    var emu: OpaquePointer?
+    try data.withUnsafeBytes { bytes in
+        try check(gme_open_data(bytes.baseAddress, bytes.count, &emu, rate))
+    }
+    guard let emu else { throw PlaybackError(message: "Unable to open music file") }
+    defer { gme_delete(emu) }
+    gme_ignore_silence(emu, 1) // Preserve source timeline for note editing.
+    try check(gme_start_track(emu, 0))
+    let voices = (0..<gme_voice_count(emu)).map { index in
+        gme_voice_name(emu, index).map { String(cString: $0) } ?? "Channel \(index + 1)"
+    }
+    gme_mute_voices(emu, muteMask)
+    var pcm = Data()
+    let maxFrames = min(Int(rate) * 60, max(1, frameLimit))
+    pcm.reserveCapacity(maxFrames * 4)
+    var samples = [Int16](repeating: 0, count: 8192)
+    var frames = 0
+    while frames < maxFrames && (exactLength || gme_track_ended(emu) == 0) {
+        try Task.checkCancellation()
+        let count = min(4096, maxFrames - frames)
+        try samples.withUnsafeMutableBufferPointer { buf in
+            try check(gme_play(emu, Int32(count * 2), buf.baseAddress))
+        }
+        samples.withUnsafeBytes { pcm.append(contentsOf: $0.prefix(count * 4)) }
+        frames += count
+    }
+    guard frames > 0 else { throw PlaybackError(message: "No audio decoded") }
+    var wav = Data("RIFF".utf8)
+    appendLE(UInt32(36 + pcm.count), to: &wav)
+    wav.append(contentsOf: "WAVEfmt ".utf8)
+    appendLE(UInt32(16), to: &wav)
+    appendLE(UInt16(1), to: &wav)
+    appendLE(UInt16(2), to: &wav)
+    appendLE(UInt32(rate), to: &wav)
+    appendLE(UInt32(rate * 4), to: &wav)
+    appendLE(UInt16(4), to: &wav)
+    appendLE(UInt16(16), to: &wav)
+    wav.append(contentsOf: "data".utf8)
+    appendLE(UInt32(pcm.count), to: &wav)
+    wav.append(pcm)
+    try wav.write(to: out, options: .atomic)
+    return RenderResult(url: out, voices: voices, seconds: Double(frames) / Double(rate))
+}

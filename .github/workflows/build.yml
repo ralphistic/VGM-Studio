@@ -20,7 +20,7 @@ jobs:
         run: |
           cmake -S vendor/gme -B vendor/host -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
           cmake --build vendor/host --parallel 3
-          swiftc -import-objc-header Sources/Bridge.h -I vendor/gme/gme Sources/FMScore.swift Sources/RollMath.swift Tests/main.swift -L vendor/host/gme -lgme -lc++ -lz -o /tmp/vgm-regression
+          swiftc -import-objc-header Sources/Bridge.h -I vendor/gme/gme Sources/FMScore.swift Sources/RollMath.swift Sources/StudioProject.swift Sources/WaveExport.swift Tests/main.swift -L vendor/host/gme -lgme -lc++ -lz -o /tmp/vgm-regression
           /tmp/vgm-regression
       - name: Compile and package
         run: |

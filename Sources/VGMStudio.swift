@@ -8,69 +8,19 @@ struct PlaybackError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }
-private func check(_ error: UnsafePointer<CChar>?) throws {
-    if let error { throw PlaybackError(message: String(cString: error)) }
-}
-struct RenderResult: Sendable {
+struct StudioShare: Identifiable {
+    let id = UUID()
     let url: URL
-    let voices: [String]
-    let seconds: Double
 }
-private func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
-    var v = value.littleEndian
-    withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+
+struct StudioShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
-func render(_ url: URL) throws -> RenderResult {
-    let scoped = url.startAccessingSecurityScopedResource()
-    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard size <= 64 * 1024 * 1024 else { throw PlaybackError(message: "File exceeds 64 MB import limit") }
-    let data = try Data(contentsOf: url)
-    guard !data.isEmpty, data.count <= 64 * 1024 * 1024 else { throw PlaybackError(message: "Empty or oversized music file") }
-    let rate: Int32 = 44100
-    var emu: OpaquePointer?
-    try data.withUnsafeBytes { bytes in
-        try check(gme_open_data(bytes.baseAddress, bytes.count, &emu, rate))
-    }
-    guard let emu else { throw PlaybackError(message: "Unable to open music file") }
-    defer { gme_delete(emu) }
-    gme_ignore_silence(emu, 1) // Preserve source timeline for note editing.
-    try check(gme_start_track(emu, 0))
-    let voices = (0..<gme_voice_count(emu)).map { index in
-        gme_voice_name(emu, index).map { String(cString: $0) } ?? "Channel \(index + 1)"
-    }
-    var pcm = Data()
-    let maxFrames = Int(rate) * 60
-    pcm.reserveCapacity(maxFrames * 4)
-    var samples = [Int16](repeating: 0, count: 8192)
-    var frames = 0
-    while frames < maxFrames && gme_track_ended(emu) == 0 {
-        try Task.checkCancellation()
-        let count = min(4096, maxFrames - frames)
-        try samples.withUnsafeMutableBufferPointer { buf in
-            try check(gme_play(emu, Int32(count * 2), buf.baseAddress))
-        }
-        samples.withUnsafeBytes { pcm.append(contentsOf: $0.prefix(count * 4)) }
-        frames += count
-    }
-    guard frames > 0 else { throw PlaybackError(message: "No audio decoded") }
-    var wav = Data("RIFF".utf8)
-    appendLE(UInt32(36 + pcm.count), to: &wav)
-    wav.append(contentsOf: "WAVEfmt ".utf8)
-    appendLE(UInt32(16), to: &wav)
-    appendLE(UInt16(1), to: &wav)
-    appendLE(UInt16(2), to: &wav)
-    appendLE(UInt32(rate), to: &wav)
-    appendLE(UInt32(rate * 4), to: &wav)
-    appendLE(UInt16(4), to: &wav)
-    appendLE(UInt16(16), to: &wav)
-    wav.append(contentsOf: "data".utf8)
-    appendLE(UInt32(pcm.count), to: &wav)
-    wav.append(pcm)
-    let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-    try wav.write(to: out, options: .atomic)
-    return RenderResult(url: out, voices: voices, seconds: Double(frames) / Double(rate))
-}
+
 @MainActor final class Player: ObservableObject {
     @Published var filename = "No file loaded"
     @Published var voices: [String] = []
@@ -88,7 +38,7 @@ func render(_ url: URL) throws -> RenderResult {
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
     @Published var editedPreview = false
-    private var originalOutput: URL?
+    private var projectTitle = ""
 
     private var audio: AVAudioPlayer?
     private var sourceData: Data?
@@ -112,7 +62,7 @@ func render(_ url: URL) throws -> RenderResult {
         audio?.pause()
         playing = false
         do {
-            let (result, parsed, editorError, source) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data) in
+            let (result, parsed, editorError, source, restored, title) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, [FMNote]?, String) in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
@@ -124,10 +74,20 @@ func render(_ url: URL) throws -> RenderResult {
                 }
                 if let coordinationError { throw coordinationError }
                 if let copyError { throw copyError }
-                let result = try render(local)
-                let source = try Data(contentsOf:local)
-                do { return (result, try FMScore.parse(source), nil, source) }
-                catch { return (result, nil, error.localizedDescription, source) }
+                let isProject = url.pathExtension.lowercased() == "vgmstudio"
+                let fileLimit = isProject ? StudioProject.fileLimit : StudioProject.sourceLimit
+                let size = try local.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= fileLimit else { throw PlaybackError(message: isProject ? "Project exceeds 128 MB" : "File exceeds 64 MB") }
+                let data = try Data(contentsOf: local, options: .mappedIfSafe)
+                let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+                if isProject {
+                    let (project, score) = try StudioProject.open(data)
+                    return (try renderWAV(project.source, to: out), score, nil, project.source, project.notes, project.title)
+                }
+                let title = url.deletingPathExtension().lastPathComponent
+                let result = try renderWAV(data, to: out)
+                do { return (result, try FMScore.parse(data), nil, data, nil, title) }
+                catch { return (result, nil, error.localizedDescription, data, nil, title) }
             }.value
             do {
                 let next = try AVAudioPlayer(contentsOf: result.url)
@@ -135,12 +95,11 @@ func render(_ url: URL) throws -> RenderResult {
                 try AVAudioSession.sharedInstance().setActive(true)
                 guard next.prepareToPlay() else { throw PlaybackError(message: "Audio preparation failed") }
                 if let output { try? FileManager.default.removeItem(at: output) }
-                if let originalOutput, originalOutput != output { try? FileManager.default.removeItem(at: originalOutput) }
-                originalOutput = result.url
                 live?.pause(); live=nil; liveNotes=nil
                 sourceData=source; muted=[];soloed=[]
                 score = parsed
-                editedNotes = parsed?.notes ?? []
+                editedNotes = restored ?? parsed?.notes ?? []
+                projectTitle = title
                 revision += 1
                 editorMessage = editorError
                 editedPreview = false
@@ -152,12 +111,44 @@ func render(_ url: URL) throws -> RenderResult {
                 do { live = try LiveAudio(data:source,seconds:next.duration); liveNotes=parsed?.notes }
                 catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
                 position = 0
-                importStatus = "Loaded"
+                importStatus = restored == nil ? "Loaded" : "Project restored"
             } catch {
                 try? FileManager.default.removeItem(at: result.url)
                 throw error
             }
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
+    }
+    func prepareExport(project: Bool) async -> StudioShare? {
+        guard !busy, let sourceData, let score else { return nil }
+        let notes = editedNotes, title = projectTitle, mask = muteMask
+        busy = true; error = nil
+        importStatus = project ? "Saving project…" : "Rendering edited WAV…"
+        defer { busy = false }
+        do {
+            let url = try await Task.detached(priority: .userInitiated) {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                do {
+                    let invalid = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
+                    let cleaned = String(title.components(separatedBy: invalid).joined(separator: "_").prefix(100))
+                    let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
+                    if project {
+                        let out = folder.appendingPathComponent(name + ".vgmstudio")
+                        try StudioProject(title: title, source: sourceData, notes: notes).encode().write(to: out, options: .atomic)
+                        return out
+                    }
+                    let out = folder.appendingPathComponent(name + " - Edited.wav")
+                    let data = try score.arrangement(source: sourceData, edited: notes)
+                    let lastEdit = notes.map { $0.end + $0.offset + $0.resize }.max() ?? 0
+                    _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: max(score.duration, lastEdit), exactLength: true)
+                    return out
+                } catch {
+                    try? FileManager.default.removeItem(at: folder)
+                    throw error
+                }
+            }.value
+            return StudioShare(url: url)
+        } catch { self.error = error.localizedDescription; return nil }
     }
     func audition(channel: Int, notes: [FMNote], from time: Double = 0) async {
         await playArrangement(from:time)
@@ -257,10 +248,10 @@ struct StudioView: View {
         NavigationStack {
             List {
                 Section("Source") {
-                    Button { importing = true } label: { Label("Open VGM / VGZ / SPC", systemImage: "folder") }.disabled(player.busy)
+                    Button { importing = true } label: { Label("Open music or project", systemImage: "folder") }.disabled(player.busy)
                     Text(player.filename).font(.subheadline)
                     Text(player.busy ? player.importStatus : pickerStatus).font(.caption).foregroundStyle(.secondary)
-                    if player.busy { ProgressView("Decoding preview…") }
+                    if player.busy { ProgressView(player.importStatus) }
                     if let error = player.error { Text(error).foregroundStyle(.red) }
                 }
                 Section(player.editedPreview ? "Edited arrangement playback" : "Original playback · up to 60 seconds") {
