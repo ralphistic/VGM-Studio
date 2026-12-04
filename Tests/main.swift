@@ -601,3 +601,35 @@ let mixedDrag = RollMath.transform([melodyDragNote,noiseDragNote],ids:[melodyDra
 require(mixedDrag[0].shift == 1 && mixedDrag[1].shift == 0 && mixedDrag.allSatisfy{$0.offset == 44},
         "Genesis mixed drag transposed percussion or failed to preserve timing")
 print("PASS: SNES stable semitone rows, snapped and bounded pitch drag, timing axis, and Genesis percussion preservation")
+
+var rcSPC = [UInt8](phraseSource)
+rcSPC[0x23] = 0x1a
+rcSPC.replaceSubrange(0xa9..<0xac,with:Array("012".utf8))
+rcSPC.replaceSubrange(0xac..<0xb0,with:Array("0000".utf8))
+let rcSPCSource = Data(rcSPC)
+try FileManager.default.createDirectory(at:testDir,withIntermediateDirectories:false)
+let rcImported = try StudioImport.prepare(rcSPCSource,fileExtension:"spc",title:"Release SPC",to:testDir.appendingPathComponent("rc-original-spc.wav"))
+require(rcImported.profile?.seconds == 12 && rcImported.editorError == nil, "SPC app import failed before release edits")
+let rcTrace = try SPCAnalysis.analyze(rcImported.source,seconds:rcImported.profile!.seconds)
+let rcPitch = rcTrace.notes.first{$0.voice==0}!
+let rcSwap = rcTrace.notes.first{$0.voice==1}!
+let rcShift = [rcPitch.id:2]
+let rcTiming = [rcPitch.id:SPCTimingEdit().updated(rcPitch,frames:rcImported.profile!.frames,move:8192,resize:-200)]
+let rcAssignments = [StudioFMGroup(ids:[rcSwap.id],instrument:instrumentB,root:60)]
+let rcProject = StudioProject(title:"Edited SNES",source:rcImported.source,notes:[],spcPitch:rcShift,spcTiming:rcTiming,fmGroups:rcAssignments)
+let rcReopened = try StudioImport.prepare(rcProject.encode(),fileExtension:"vgmstudio",title:"Reopen",to:testDir.appendingPathComponent("rc-reopened-spc.wav"))
+require(rcReopened.title == "Edited SNES" && rcReopened.project?.spcPitch == rcShift
+    && rcReopened.project?.spcTiming == rcTiming && rcReopened.project?.resolvedFM == rcAssignments,
+    "App project reload lost SNES pitch, timing or FM assignment")
+let rcOrigWav = try Data(contentsOf:rcImported.render.url)
+let rcReopenedWav = try Data(contentsOf:rcReopened.render.url)
+require(rcReopenedWav == rcOrigWav,"Reopening an edited SNES project changed its original source audio")
+let rcEditedURL = testDir.appendingPathComponent("rc-edited-spc.wav")
+_ = try SPCStreamingExport.render(rcReopened.source,profile:rcReopened.profile!,to:rcEditedURL,
+    shifts:rcReopened.project!.spcPitch ?? [:],timing:rcReopened.project!.spcTiming ?? [:],swaps:rcReopened.project!.resolvedFM)
+let rcEditedWav = try Data(contentsOf:rcEditedURL)
+require(rcEditedWav.count == rcOrigWav.count && rcEditedWav != rcOrigWav,"Edited SNES WAV was truncated or unchanged")
+let rcMovedPCM = try snesWindow(rcEditedURL,8300..<8950)
+require(rms(rcMovedPCM,0,650)>20,"Edited SPC WAV did not contain the saved timing move")
+try FileManager.default.removeItem(at:testDir)
+print("PASS: SPC app import through pitch, timing, FM replacement, portable project reopen and audible WAV export")
