@@ -513,3 +513,70 @@ require(originalSPCResult.seconds == 82 && rms(originalLateNative,0,3000)>20 && 
 require(originalLateNative != streamedLate, "Late edits did not change the full-length WAV")
 try FileManager.default.removeItem(at: testDir)
 print("PASS: original 82-second SPC playback WAV, audible late section, and independent edited WAV")
+
+func gzipFixture(_ source: Data) throws -> Data {
+    var z = z_stream()
+    require(deflateInit2_(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 31, 8, Z_DEFAULT_STRATEGY,
+                          zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK, "gzip fixture initialization")
+    defer { deflateEnd(&z) }
+    var result = Data()
+    var block = [UInt8](repeating: 0,count:4096)
+    return source.withUnsafeBytes { raw in
+        z.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: UInt8.self).baseAddress)
+        z.avail_in = UInt32(raw.count)
+        while true {
+            let size = block.count
+            let status = block.withUnsafeMutableBufferPointer { buf in
+                z.next_out = buf.baseAddress
+                z.avail_out = UInt32(size)
+                return deflate(&z,Z_FINISH)
+            }
+            result.append(contentsOf: block.prefix(size-Int(z.avail_out)))
+            if status == Z_STREAM_END { return result }
+            require(status == Z_OK, "gzip fixture compression")
+        }
+    }
+}
+
+func rejectsVGZ(_ bytes: Data, limit: Int = StudioProject.sourceLimit, message: String) {
+    do {
+        _ = try VGZImport.source(bytes, fileExtension: "vgz", outputLimit: limit)
+        fatalError("VGZ should reject: " + message)
+    } catch { require(error.localizedDescription.contains(message), "Wrong VGZ error: " + error.localizedDescription) }
+}
+
+let gzipVGM = try gzipFixture(dualSource)
+let normalizedVGM = try VGZImport.source(gzipVGM, fileExtension: "VGZ")
+require(normalizedVGM == dualSource, "VGZ unpacking changed original commands")
+let exactlyBoundedVGM = try VGZImport.source(gzipVGM, fileExtension: "vgz", outputLimit: dualSource.count)
+require(exactlyBoundedVGM == dualSource,"Valid VGZ at the size limit was rejected")
+rejectsVGZ(gzipVGM,limit:dualSource.count-1,message:"expands beyond")
+rejectsVGZ(Data(gzipVGM.dropLast(5)),message:"corrupt or incomplete")
+var badCRC = gzipVGM; badCRC[badCRC.count-8] ^= 0x01
+rejectsVGZ(badCRC,message:"corrupt or incomplete")
+rejectsVGZ(gzipVGM + gzipVGM,message:"Unexpected data")
+rejectsVGZ(Data("invalid".utf8),message:"not a valid gzip-compressed VGM")
+let notMusicGzip = try gzipFixture(Data("not music".utf8))
+rejectsVGZ(notMusicGzip,message:"does not contain a VGM")
+let expandedFixture = Data("Vgm ".utf8) + Data(repeating: 0,count:256_000)
+let expansionGzip = try gzipFixture(expandedFixture)
+rejectsVGZ(expansionGzip,limit:32_000,message:"expands beyond")
+
+try FileManager.default.createDirectory(at:testDir,withIntermediateDirectories:false)
+let rawImport = try StudioImport.prepare(dualSource,fileExtension:"vgm",title:"plain",to:testDir.appendingPathComponent("plain.wav"))
+let packedImport = try StudioImport.prepare(gzipVGM,fileExtension:"vgz",title:"packed",to:testDir.appendingPathComponent("packed.wav"))
+require(packedImport.source == rawImport.source && packedImport.score?.notes == rawImport.score?.notes && packedImport.editorError == nil,
+        "App import paths disagree on VGZ notes")
+let rawPreview = try Data(contentsOf:rawImport.render.url), packedPreview = try Data(contentsOf:packedImport.render.url)
+require(packedPreview == rawPreview,"App import VGZ preview differs from raw VGM")
+let fromPacked = try StudioProject(title:"Edited VGZ",source:packedImport.source,notes:dualEdited).encode()
+let reopenedVGZProject = try StudioImport.prepare(fromPacked,fileExtension:"vgmstudio",title:"reopen",to:testDir.appendingPathComponent("reopened.wav"))
+require(reopenedVGZProject.title == "Edited VGZ" && reopenedVGZProject.project?.notes == dualEdited
+        && reopenedVGZProject.source == dualSource,"Project originating from VGZ lost edits or original VGM data")
+let editedFromVGZ = try reopenedVGZProject.score!.arrangement(source:reopenedVGZProject.source,edited:reopenedVGZProject.project!.notes)
+let editedFromRaw = try rawImport.score!.arrangement(source:rawImport.source,edited:dualEdited)
+require(editedFromVGZ == editedFromRaw && editedFromVGZ != dualSource,"VGZ project did not produce the same edited arrangement")
+let changedVGZWAV = try renderWAV(editedFromVGZ,to:testDir.appendingPathComponent("edited-vgz.wav"))
+require((try Data(contentsOf:changedVGZWAV.url)) != rawPreview,"Edited VGZ export was the unedited sound")
+try FileManager.default.removeItem(at:testDir)
+print("PASS: direct VGZ import/waveform equivalence, bounded valid stream, corrupt/oversized rejection, project reload and edited WAV")

@@ -69,41 +69,35 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         audio?.pause()
         playing = false
         do {
-            let (result, parsed, editorError, source, restored, title, profile) = try await Task.detached(priority: .userInitiated) { () -> (RenderResult, FMScore?, String?, Data, StudioProject?, String, SPCPlaybackProfile?) in
+            let imported = try await Task.detached(priority: .userInitiated) { () -> StudioImport in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let suffix = url.pathExtension
+                let fileLimit = StudioImport.limit(for: suffix)
+                let isProject = suffix.lowercased() == "vgmstudio"
+                let tooLarge = isProject ? "Project exceeds 128 MB" : "File exceeds 64 MB"
                 let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
                 defer { try? FileManager.default.removeItem(at: local) }
                 var coordinationError: NSError?
                 var copyError: Error?
                 NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
-                    do { try FileManager.default.copyItem(at: readable, to: local) } catch { copyError = error }
+                    do {
+                        if let size = try? readable.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > fileLimit {
+                            throw PlaybackError(message: tooLarge)
+                        }
+                        try FileManager.default.copyItem(at: readable, to: local)
+                    } catch { copyError = error }
                 }
                 if let coordinationError { throw coordinationError }
                 if let copyError { throw copyError }
-                let isProject = url.pathExtension.lowercased() == "vgmstudio"
-                let fileLimit = isProject ? StudioProject.fileLimit : StudioProject.sourceLimit
                 let size = try local.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard size <= fileLimit else { throw PlaybackError(message: isProject ? "Project exceeds 128 MB" : "File exceeds 64 MB") }
+                guard size <= fileLimit else { throw PlaybackError(message: tooLarge) }
                 let data = try Data(contentsOf: local, options: .mappedIfSafe)
                 let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-                if isProject {
-                    let (project, score) = try StudioProject.openAny(data)
-                    if project.source.starts(with: SPCAnalysis.signature) {
-                        let profile = try SPCPlaybackProfile.read(project.source)
-                        return (try SPCStreamingExport.render(project.source, profile: profile, to: out), nil, nil, project.source, project, project.title, profile)
-                    }
-                    return (try renderWAV(project.source, to: out), score, nil, project.source, project, project.title, nil)
-                }
-                let title = url.deletingPathExtension().lastPathComponent
-                if data.starts(with: SPCAnalysis.signature) {
-                    let profile = try SPCPlaybackProfile.read(data)
-                    return (try SPCStreamingExport.render(data, profile: profile, to: out), nil, nil, data, nil, title, profile)
-                }
-                let result = try renderWAV(data, to: out)
-                do { return (result, try FMScore.parse(data), nil, data, nil, title, nil) }
-                catch { return (result, nil, error.localizedDescription, data, nil, title, nil) }
+                return try StudioImport.prepare(data, fileExtension: suffix, title: url.deletingPathExtension().lastPathComponent, to: out)
             }.value
+            let result = imported.render, parsed = imported.score, source = imported.source
+            let restored = imported.project, profile = imported.profile
             do {
                 let next = try AVAudioPlayer(contentsOf: result.url)
                 try AVAudioSession.sharedInstance().setCategory(.playback)
@@ -120,9 +114,9 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 brrGroups=restored?.resolvedBRR ?? []; fmGroups=restored?.resolvedFM ?? []
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
-                projectTitle = title
+                projectTitle = imported.title
                 revision += 1
-                editorMessage = editorError
+                editorMessage = imported.editorError
                 editedPreview = false
                 audio = next
                 output = result.url
