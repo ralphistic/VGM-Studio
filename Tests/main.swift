@@ -674,3 +674,42 @@ let rcMovedPCM = try snesWindow(rcEditedURL,8300..<8950)
 require(rms(rcMovedPCM,0,650)>20,"Edited SPC WAV did not contain the saved timing move")
 try FileManager.default.removeItem(at:testDir)
 print("PASS: SPC app import through pitch, timing, FM replacement, portable project reopen and audible WAV export")
+
+func sf2DirectoryFixture() -> Data {
+    func labeled(_ name: String, _ bytes: Data) -> Data {
+        var result = Data(name.utf8)
+        appendLE(UInt32(bytes.count), to: &result)
+        result.append(bytes)
+        if !bytes.count.isMultiple(of: 2) { result.append(0) }
+        return result
+    }
+    func preset(_ name: String, _ program: UInt16, _ bank: UInt16, _ bag: UInt16) -> Data {
+        var row = Data(name.utf8)
+        row.append(Data(repeating: 0, count: 20 - row.count))
+        appendLE(program, to: &row); appendLE(bank, to: &row); appendLE(bag, to: &row)
+        row.append(Data(repeating: 0, count: 12))
+        return row
+    }
+    let info = labeled("LIST", Data("INFO".utf8) + labeled("ifil", Data([2,0,4,0])) + labeled("INAM", Data([65,66,0])))
+    let sampleData = labeled("LIST", Data("sdta".utf8) + labeled("smpl", Data(repeating: 0, count: 256)))
+    let rows = preset("Original", 12, 2, 0) + preset("Duplicate", 12, 2, 1)
+        + preset("Drum bank", 18, 128, 2) + preset("EOP", 0, 0, 3)
+    let data = labeled("LIST", Data("pdta".utf8) + labeled("phdr", rows) +
+                       labeled("pbag", Data(repeating: 0, count: 16)))
+    return labeled("RIFF", Data("sfbk".utf8) + info + sampleData + data)
+}
+let sf2Directory = sf2DirectoryFixture()
+let sf2Presets = try SoundFontBank.presets(in: sf2Directory)
+require(sf2Presets.map(\.name) == ["Original", "Drum bank"] &&
+        sf2Presets.map(\.bank) == [2,128] && sf2Presets.map(\.program) == [12,18],
+        "SoundFont directory list lost name, address, or priority of duplicate presets")
+var renamedSoundFont = SavedSoundFontPreset(bankID: UUID(), preset: sf2Presets[0], name: "Piano II")
+let savedSoundFont = try JSONDecoder().decode(SavedSoundFontPreset.self, from: JSONEncoder().encode(renamedSoundFont))
+require(savedSoundFont == renamedSoundFont && savedSoundFont.valid, "Renamed SoundFont preset lost its bank or address")
+renamedSoundFont.name = " "
+require(!renamedSoundFont.valid, "Empty SoundFont preset name was accepted")
+require((try? SoundFontBank.presets(in: Data(sf2Directory.dropLast()))) == nil, "Truncated SoundFont bank was accepted")
+var corruptChunk = sf2Directory
+corruptChunk.replaceSubrange(16..<20, with: [255, 255, 255, 255])
+require((try? SoundFontBank.presets(in: corruptChunk)) == nil, "Out-of-bounds SoundFont chunk was accepted")
+print("PASS: bounded SoundFont preset directory, duplicate priority, and stable renameable preset reference")
