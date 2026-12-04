@@ -12,7 +12,7 @@ private func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
     var v = value.littleEndian
     withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
 }
-func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int = 44100 * 60, exactLength: Bool = false) throws -> RenderResult {
+func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int = 44100 * 60, exactLength: Bool = false, brrClips: [BRRMixClip] = []) throws -> RenderResult {
     guard !data.isEmpty, data.count <= StudioProject.sourceLimit else { throw PlaybackError(message: "Empty or oversized music file") }
     let rate: Int32 = 44100
     var emu: OpaquePointer?
@@ -42,6 +42,7 @@ func renderWAV(_ data: Data, to out: URL, muteMask: Int32 = 0, frameLimit: Int =
         try samples.withUnsafeMutableBufferPointer { buf in
             try check(gme_play(emu, Int32(count * 2), buf.baseAddress))
         }
+        if !brrClips.isEmpty { BRRMixClip.mix(brrClips, at: frames, count: count, into: &samples) }
         let pcm = samples.withUnsafeBytes { Data($0.prefix(count * 4)) }
         try file.write(contentsOf: pcm)
         frames += count

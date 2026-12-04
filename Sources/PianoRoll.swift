@@ -11,6 +11,7 @@ struct PianoRoll: View {
     @State private var showInstruments = false
     @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
     @State private var share: StudioShare?
+    @State private var showBRR = false
     @State private var focus: Int? = nil
     @State private var arrangement = true
     @State private var multi = false
@@ -105,6 +106,8 @@ struct PianoRoll: View {
                 Menu("More") {
                     Button("Save editable project") { Task { share = await player.prepareExport(project: true) } }
                     Button("Export edited WAV") { Task { share = await player.prepareExport(project: false) } }
+                    Button("Preview SNES instrument swap") { showBRR = true }
+                        .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
                     if let url=player.output {ShareLink(item:url){Text("Export original WAV")}}
                 }.disabled(player.busy)
@@ -114,6 +117,7 @@ struct PianoRoll: View {
             Text(arrangement ? "Tap lane name for height; drag to reorder. PSG M/S is grouped." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
         }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
+        .sheet(isPresented: $showBRR) { BRRReplacementView(player: player, ids: selected) }
         .sheet(isPresented:$showInstruments) {
             FMInstrumentEditor(extracted:FMInstrument.extract(score.notes),initial:player.editedNotes.first{selected.contains($0.id) && (0..<6).contains($0.channel)}.map{FMInstrument(name:"Selected patch",patch:$0.patch)},saved:$savedInstruments,apply:{ instrument in
                 let old=player.editedNotes

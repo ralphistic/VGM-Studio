@@ -302,3 +302,32 @@ require(reopenedSNES == snesProject && genesisScore == nil, "SNES project lost s
 let reopenedAudioSNES = try SPCAnalysis.render(reopenedSNES.source, seconds: 0.2, shifts: reopenedSNES.spcPitch ?? [:])
 require(reopenedAudioSNES == octaveSNES, "Reopened SNES project changed the edited sound")
 print("PASS: SNES project restores the original SPC, pitch edits, and mix")
+
+let originalBRR = try SPCAnalysis.analyze(soundSPC, seconds: 0.2).samples[0]
+let reusable = BRRInstrument(name: "SNES loop", brr: originalBRR.brr, loopByteOffset: originalBRR.loopByteOffset)
+require(reusable.valid, "Original looping BRR did not enter the library")
+let linkedLibrary = BRRInstrument.library(try JSONEncoder().encode([reusable]))
+require(linkedLibrary == [reusable], "Shared BRR library did not round-trip")
+let brrLower = try reusable.voice(midi: 48, duration: 0.2)
+let brrHigher = try reusable.voice(midi: 60, duration: 0.2)
+let brrRatio = hz(brrHigher, start: 800, end: 5600)/hz(brrLower, start: 800, end: 5600)
+require(rms(brrLower, 800, 5600)>100 && abs(brrRatio-2)<0.03, "Reusable BRR instrument does not track pitch")
+let mixIDs: Set<Int> = [dualScore.notes[0].id]
+let clips = try BRRMixClip.replacement(reusable, notes: dualScore.notes, ids: mixIDs, muteMask: 0)
+require(clips.count == 1 && clips[0].start == 44100, "BRR replacement lost Genesis note timing")
+let unselected = dualScore.notes.filter { !mixIDs.contains($0.id) }
+let preserved = try dualScore.arrangement(source: dualSource, edited: unselected)
+let preservedScore = try FMScore.parse(preserved)
+require(preservedScore.notes.count == 1 && preservedScore.notes[0].channel == unselected[0].channel
+        && preservedScore.notes[0].patch == unselected[0].patch, "BRR replacement damaged the untouched Genesis voice")
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let replacement = testDir.appendingPathComponent("mixed.wav")
+_ = try renderWAV(preserved, to: replacement, frameLimit: 88200, exactLength: true, brrClips: clips)
+let mixedPCM = wavePCM([UInt8](try Data(contentsOf: replacement)))
+require(rms(mixedPCM, 50000, 60000)>100, "BRR overlay inaudible in exported Genesis mix")
+let before = try reusable.voice(midi: 60, duration: 0.06)
+var block = [Int16](repeating: 0, count: 4000)
+BRRMixClip.mix([.init(start: 300, frames: 500, pcm: before)], at: 0, count: 2000, into: &block)
+require(block[0..<600].allSatisfy{$0==0} && block[1600..<4000].allSatisfy{$0==0}, "BRR overlay leaked outside note")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: shared instrument library, hardware BRR loop and pitch, and Genesis/SNES full mix replacement")

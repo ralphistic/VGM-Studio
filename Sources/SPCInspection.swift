@@ -14,6 +14,22 @@ struct SPCInspection: View {
     @State private var editedAudio: AVAudioPlayer?
     @State private var export: StudioShare?
     @State private var rendering = false
+    @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
+    @State private var sampleSaved: String?
+
+    private func save(_ sample: SPCSample) {
+        let instrument = BRRInstrument(name: "\(player.filename) · Sample \(sample.id)", brr: sample.brr, loopByteOffset: sample.loopByteOffset)
+        guard instrument.valid else { issue = "This sample cannot fit in the replacement synth"; return }
+        var library = BRRInstrument.library(savedBRR)
+        guard !library.contains(where: { $0.brr == instrument.brr && $0.loopByteOffset == instrument.loopByteOffset })
+        else { sampleSaved = "That sample is already in your library"; return }
+        guard library.count < 40 else { issue = "The BRR library is full"; return }
+        do {
+            library.append(instrument)
+            savedBRR = try JSONEncoder().encode(library)
+            sampleSaved = "Saved sample \(sample.id) to the instrument library"
+        } catch { issue = error.localizedDescription }
+    }
 
     private func transpose(_ delta: Int) {
         guard let selected else { return }
@@ -79,13 +95,18 @@ struct SPCInspection: View {
                 Section("BRR samples") {
                     Text("Raw samples from the SPC’s starting memory. Banks loaded later may differ.").font(.caption).foregroundStyle(.secondary)
                     if result.samples.isEmpty { Text("No complete samples found") }
+                    if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
                     ForEach(result.samples) { sample in
-                        Button {
+                        Menu {
+                            Button("Save instrument") { save(sample) }
+                            Button("Share raw BRR") {
+
                             do { share = try prepareSample(sample) }
                             catch { issue = error.localizedDescription }
+                            }
                         } label: {
                             VStack(alignment: .leading) {
-                                Label("Share sample \(sample.id)", systemImage: "square.and.arrow.up")
+                                Label("Sample \(sample.id)", systemImage: "waveform")
                                 let count = (sample.brr.count / 9) * 16
                                 let loop = sample.loopByteOffset.map { "loop starts at sample \($0 / 9 * 16)" } ?? "one-shot"
                                 Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)

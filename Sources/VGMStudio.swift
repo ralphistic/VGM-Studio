@@ -159,6 +159,27 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         }.value
         return StudioShare(url: url)
     }
+    func exportBRRReplacement(instrument: BRRInstrument, selected: Set<Int>) async throws -> StudioShare {
+        guard let sourceData, let score else { throw PlaybackError(message: "Open a Genesis arrangement first") }
+        let notes = editedNotes, mask = muteMask
+        let chosen = Set(notes.filter { (0..<6).contains($0.channel) && selected.contains($0.id) }.map { $0.id })
+        guard !chosen.isEmpty else { throw PlaybackError(message: "Select at least one Genesis FM note") }
+        let url = try await Task.detached(priority: .userInitiated) {
+            let clips = try BRRMixClip.replacement(instrument, notes: notes, ids: chosen, muteMask: mask)
+            guard !clips.isEmpty else { throw PlaybackError(message: "Selected notes are muted or have no audible duration") }
+            let remaining = notes.filter { !chosen.contains($0.id) }
+            let data = try score.arrangement(source: sourceData, edited: remaining)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let out = folder.appendingPathComponent("Genesis - SNES Instrument Preview.wav")
+            do {
+                let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
+                _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
+                return out
+            } catch { try? FileManager.default.removeItem(at: folder); throw error }
+        }.value
+        return StudioShare(url: url)
+    }
     func prepareExport(project: Bool) async -> StudioShare? {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
