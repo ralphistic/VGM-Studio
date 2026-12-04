@@ -345,6 +345,44 @@ let storedSwap = StudioBRRAssignment(ids: mixIDs, instrument: reusable)
 let portableBRR = StudioProject(title: "Cross-console Genesis", source: dualSource, notes: dualScore.notes, brrAssignment: storedSwap)
 let (reopenedBRR, _) = try StudioProject.open(portableBRR.encode())
 require(reopenedBRR.brrAssignment == storedSwap, "Genesis cross-console assignment did not survive save/reopen")
+// Extract SNES bytes, shape and rename them, then hear the same saved instrument in a Genesis export.
+var rawTwoBlocks = reusable.brr + reusable.brr
+rawTwoBlocks[0] &= 0xfc
+var shaped = BRRInstrument(name: "Boss variant", brr: rawTwoBlocks, loopByteOffset: 0)
+shaped.shape = BRRShape(startBlock: 0, endBlock: 1, attackMS: 70, decayMS: 40,
+                        sustainPercent: 55, releaseMS: 100)
+require(shaped.valid && shaped.name == "Boss variant", "Edited instrument is invalid")
+require(shaped.selectedSample().bytes.count == 9 && shaped.selectedSample().loop == 0 &&
+        shaped.selectedSample().bytes[0] & 3 == 3, "Tail trim broke the retained BRR loop")
+var cropped = shaped
+cropped.shape?.startBlock = 1; cropped.shape?.endBlock = 2
+require(cropped.selectedSample().loop == nil && cropped.selectedSample().bytes[0] & 3 == 1 &&
+        cropped.brr == rawTwoBlocks, "Onset trim did not turn a removed loop into a one-shot")
+var malformed = shaped
+malformed.shape?.endBlock = Int.max
+require(!malformed.valid, "Invalid BRR range accepted")
+let shapedPCM = try shaped.voice(midi: 60, duration: 0.2)
+require(shapedPCM.count == 19_200 && rms(shapedPCM, 20, 300) < rms(brrHigher, 20, 300) * 0.3 &&
+        rms(shapedPCM, 6600, 7100) > 10 && rms(shapedPCM, 9350, 9580) < rms(shapedPCM, 6600, 7100) * 0.3,
+        "The rendered ADSR attack or release differs from the editor")
+let shapeLibrary = BRRInstrument.library(try JSONEncoder().encode([reusable, shaped, malformed]))
+require(shapeLibrary == [reusable, shaped], "Shaped library serialization or validation failed")
+let originalShapedSwaps = [StudioBRRAssignment(ids: mixIDs, instrument: shaped)]
+let shapedSession = StudioProject(title: "Shaped instrument", source: dualSource, notes: dualScore.notes,
+                                  brrGroups: originalShapedSwaps)
+let (restoredShape, restoreShapeScore) = try StudioProject.open(shapedSession.encode())
+require(restoredShape.resolvedBRR == originalShapedSwaps, "Renamed, shaped BRR lost on project reopen")
+let shapedMix = try BRRMixClip.replacements(restoredShape.resolvedBRR, notes: restoreShapeScore.notes, muteMask: 0)
+require(shapedMix.count == 1 && shapedMix[0].frames > clips[0].frames && shapedMix[0].pcm != clips[0].pcm,
+        "Reopened Genesis replacement ignored sample settings")
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let shapedWAV = testDir.appendingPathComponent("shaped.wav")
+_ = try renderWAV(preserved, to: shapedWAV, frameLimit: 88200, exactLength: true, brrClips: shapedMix)
+let shapedWAVPCM = wavePCM([UInt8](try Data(contentsOf: shapedWAV)))
+require(shapedWAVPCM != mixedPCM && rms(shapedWAVPCM, 50000, 60000) > 30,
+        "Export did not audibly use the shaped BRR")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: renameable BRR library, non-destructive start/end and ADSR, Genesis project reload and audible WAV")
 let storedFM = StudioFMAssignment(id: 0, instrument: FMInstrument(name: "FM", patch: n.patch), root: 60)
 let portableFM = StudioProject(title: "Cross-console SNES", source: soundSPC, notes: [], spcPitch: [:], fmAssignment: storedFM)
 let (reopenedFM, _) = try StudioProject.openAny(portableFM.encode())

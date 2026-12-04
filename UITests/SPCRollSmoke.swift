@@ -28,4 +28,36 @@ final class SPCRollSmoke: XCTestCase {
         XCTAssertNotEqual(timing.label, before, app.debugDescription)
         XCTAssertEqual(pitch.label, "Pitch +2 st", "Timing drag must not retune the note")
     }
+
+    func testSNESInstrumentCanBeRenamedAndTrimmed() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VGM_STUDIO_UI_FIXTURE_KIND"] = "spc"
+        app.launchEnvironment["VGM_STUDIO_UI_FIXTURE"] = "H4sIAAAAAAACA+3aLUuDURQA4LtZVgTB9oJyw6p6VcTux5KIcGHJMtAgiBZ965ptDIxiEPwXgt0ivD9gP2DZFYviNInVgR88TzmHc+DAOfnk3e28kPc211OK+fT85CC2jo4P41bnrBPLtLiaiqKYD/Xw49LyShoLMEHDRu/hMcxVL4Pq+boa9Xee+rXRsNYbfC7uvxeXXl0LAAAAAAAA4A9IwW8BAAAA/FM3U+0yT99d3d+WG7PNtcuLGTcBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABg8rrd0KiPw0f+tffd4fH37/8GQlvVoAACAQA="
+        app.launch()
+        let editor = app.buttons["Open SNES arrangement"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 40), app.debugDescription)
+        editor.tap()
+        let source = app.buttons["brr.source.2"]
+        for _ in 0..<10 {
+            if source.exists && source.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(source.exists && source.isHittable, app.debugDescription)
+        source.tap()
+        let edit = app.buttons["Edit and save instrument"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), app.debugDescription)
+        edit.tap()
+        let name = app.textFields["brr.name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 10), app.debugDescription)
+        name.tap()
+        name.typeText(" Test Variant")
+        XCTAssertTrue((name.value as? String)?.hasSuffix("Test Variant") ?? false)
+        let start = app.sliders["brr.start"]
+        XCTAssertTrue(start.exists, app.debugDescription)
+        start.adjust(toNormalizedSliderPosition: 1)
+        XCTAssertTrue(app.staticTexts["Keep samples 16–32 of 32"].exists, app.debugDescription)
+        app.buttons["brr.save"].tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Test Variant")).firstMatch.waitForExistence(timeout: 10),
+                      app.debugDescription)
+    }
 }

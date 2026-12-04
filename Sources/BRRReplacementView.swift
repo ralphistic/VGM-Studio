@@ -12,6 +12,7 @@ struct BRRReplacementView: View {
     @State private var share: StudioShare?
     @State private var busy = false
     @State private var error: String?
+    @State private var editing: BRRInstrument?
 
     var body: some View {
         NavigationStack {
@@ -26,7 +27,8 @@ struct BRRReplacementView: View {
                                 Button(sample.name) { instrument = sample; result = nil; audio?.stop() }
                             }
                         }.disabled(busy)
-                        if instrument != nil {
+                        if let entry = instrument {
+                            Button("Edit saved instrument") { editing = entry }.disabled(busy)
                             Stepper("Root MIDI note: \(instrument?.root ?? 60)", value: Binding(get: {
                                 instrument?.root ?? 60
                             }, set: { value in instrument?.root = value; result = nil; audio?.stop() }), in: 0...127)
@@ -58,6 +60,19 @@ struct BRRReplacementView: View {
         }
         .onDisappear { audio?.stop() }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
+        .sheet(item: $editing) { entry in
+            BRRInstrumentEditor(instrument: entry, beforePreview: { player.stop(); audio?.stop() }) { edited in
+                var library = BRRInstrument.library(savedBRR)
+                guard let index = library.firstIndex(where: { $0.id == edited.id }) else {
+                    throw PlaybackError(message: "This instrument is no longer in the library")
+                }
+                library[index] = edited
+                savedBRR = try JSONEncoder().encode(library)
+                instrument = edited
+                result = nil
+                audio?.stop()
+            }
+        }
     }
 
     @MainActor private func makePreview() async {

@@ -31,19 +31,22 @@ struct SPCInspection: View {
     @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
     @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
     @State private var sampleSaved: String?
+    @State private var editBRR: BRRInstrument?
 
-    private func save(_ sample: SPCSample) {
-        let instrument = BRRInstrument(name: "\(player.filename) · Sample \(sample.id)", brr: sample.brr, loopByteOffset: sample.loopByteOffset)
-        guard instrument.valid else { issue = "This sample cannot fit in the replacement synth"; return }
+    private func draft(_ sample: SPCSample) -> BRRInstrument {
+        BRRInstrument(name: "\(player.filename) · Sample \(sample.id)", brr: sample.brr, loopByteOffset: sample.loopByteOffset)
+    }
+
+    private func save(_ instrument: BRRInstrument) throws {
+        guard instrument.valid else { throw PlaybackError(message: "This sample cannot fit in the replacement synth") }
         var library = BRRInstrument.library(savedBRR)
-        guard !library.contains(where: { $0.brr == instrument.brr && $0.loopByteOffset == instrument.loopByteOffset })
-        else { sampleSaved = "That sample is already in your library"; return }
-        guard library.count < 40 else { issue = "The BRR library is full"; return }
-        do {
+        if let index = library.firstIndex(where: { $0.id == instrument.id }) {
+            library[index] = instrument
+        } else if library.count < 40 {
             library.append(instrument)
-            savedBRR = try JSONEncoder().encode(library)
-            sampleSaved = "Saved sample \(sample.id) to the instrument library"
-        } catch { issue = error.localizedDescription }
+        } else { throw PlaybackError(message: "The BRR library is full") }
+        savedBRR = try JSONEncoder().encode(library)
+        sampleSaved = "Saved \(instrument.name) to the instrument library"
     }
 
     private func transpose(_ delta: Int) {
@@ -121,6 +124,7 @@ struct SPCInspection: View {
                 traceSection(result)
                 previewSection
                 sampleSection(result)
+                brrLibrarySection
             } else if issue == nil {
                 ProgressView("Tracing the SNES sound chip…")
             }
@@ -128,6 +132,11 @@ struct SPCInspection: View {
         }
         .navigationTitle("SNES voices")
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
+        .sheet(item: $editBRR) { entry in
+            BRRInstrumentEditor(instrument: entry, beforePreview: {
+                player.stop(); editedAudio?.stop()
+            }, onSave: save)
+        }
         .onDisappear { editedAudio?.stop() }
         .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil; pitchFocus = nil; dragPreview = nil }
         .task {
@@ -268,7 +277,16 @@ struct SPCInspection: View {
             if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
             ForEach(result.samples) { sample in
                 Menu {
-                    Button("Save instrument") { save(sample) }
+                    Button("Edit and save instrument") { editBRR = draft(sample) }
+                    Button("Save original instrument") {
+                        let original = draft(sample)
+                        if BRRInstrument.library(savedBRR).contains(where: {
+                            $0.shape == nil && $0.brr == original.brr && $0.loopByteOffset == original.loopByteOffset
+                        }) { sampleSaved = "That original sample is already in your library" }
+                        else {
+                            do { try save(original) } catch { issue = error.localizedDescription }
+                        }
+                    }
                     Button("Share raw BRR") {
 
                     do { share = try prepareSample(sample) }
@@ -281,7 +299,17 @@ struct SPCInspection: View {
                         let loop = sample.loopByteOffset.map { "loop starts at sample \($0 / 9 * 16)" } ?? "one-shot"
                         Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)
                     }
-                }
+                }.accessibilityIdentifier("brr.source.\(sample.id)")
+            }
+        }
+    }
+
+    private var brrLibrarySection: some View {
+        Section("Saved SNES instruments") {
+            let library = BRRInstrument.library(savedBRR)
+            if library.isEmpty { Text("Save a BRR sample to reuse it in a Genesis arrangement.") }
+            ForEach(library) { entry in
+                Button { editBRR = entry } label: { Label(entry.name, systemImage: "slider.horizontal.3") }
             }
         }
     }

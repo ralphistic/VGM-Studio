@@ -207,7 +207,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             let out = folder.appendingPathComponent("Genesis - SNES Instrument Preview.wav")
             do {
-                let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
+                let length = max(StudioTimeline.editedLength(original: score.duration, notes: notes),
+                                 clips.map { $0.start + $0.frames }.max() ?? 0)
                 _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
                 return out
             } catch { try? FileManager.default.removeItem(at: folder); throw error }
@@ -239,7 +240,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     let replaced = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
                     let clips = try BRRMixClip.replacements(groups, notes: notes, muteMask: mask)
                     let data = try score.arrangement(source: sourceData, edited: notes.filter { !replaced.contains($0.id) })
-                    let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
+                    let length = max(StudioTimeline.editedLength(original: score.duration, notes: notes),
+                                 clips.map { $0.start + $0.frames }.max() ?? 0)
                     _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
                     return out
                 } catch {
