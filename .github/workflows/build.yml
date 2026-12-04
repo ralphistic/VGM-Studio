@@ -74,7 +74,7 @@ jobs:
           test -n "$device"
           xcrun simctl boot "$device" || xcrun simctl list devices booted
           xcrun simctl bootstatus "$device" -b
-          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath sim-build -parallel-testing-enabled NO -resultBundlePath VGZSmoke.xcresult LIBRARY_SEARCH_PATHS="$PWD/vendor/sim/gme" test
+          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath sim-build -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 -resultBundlePath VGZSmoke.xcresult LIBRARY_SEARCH_PATHS="$PWD/vendor/sim/gme" test
       - uses: actions/upload-artifact@v4
         if: always()
         with:

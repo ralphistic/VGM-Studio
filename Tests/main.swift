@@ -785,9 +785,10 @@ func snesSfWAV(_ name: String, _ assignment: SoundFontArrangement, mask: UInt8 =
 let snesSounded = try snesSfWAV("swapped", spcSoundFontRestored.soundFont!)
 let snesHigh = try snesSfWAV("octave", sfNSHigh)
 let snesMuted = try snesSfWAV("mute", sfNS, mask: 1)
-let l = hz(snesSounded, start: 800, end: 5600), h = hz(snesHigh, start: 800, end: 5600)
+let snesSFLowHz = hz(snesSounded, start: 800, end: 5600)
+let snesSFHighHz = hz(snesHigh, start: 800, end: 5600)
 require(snesSounded != originalSNES && rms(snesSounded, 800, 5600) > 100 &&
-        rms(snesMuted, 800, 5600) < 2 && l > 0 && abs(h/l - 2) < 0.12,
+        rms(snesMuted, 800, 5600) < 2 && snesSFLowHz > 0 && abs(snesSFHighHz/snesSFLowHz - 2) < 0.12,
         "SNES SoundFont export did not replace the chip voice, distinguish presets, or respect mute")
 let curveTest = try SoundFontSampler.render(bankURL: nativeBankURL, preset: nativePresets[0], note: 60, gate: 12_000,
                                             tail: 0, tuning: [.init(frame: 6000, cents: 1200)])
