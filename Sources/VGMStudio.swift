@@ -427,6 +427,10 @@ struct StudioView: View {
                     } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
                 }
+                Section("Instruments") {
+                    NavigationLink("SoundFont library") { SoundFontLibraryView(beforePlay: { player.stop() }) }
+                        .disabled(player.busy)
+                }
                 Section("Emulator channels") {
                     ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in HStack { Text(name); Spacer(); Button("M") { player.mute(index) }.tint(player.muted.contains(index) ? .orange : .secondary); Button("S") { player.solo(index) }.tint(player.soloed.contains(index) ? .yellow : .secondary) }.buttonStyle(.bordered).disabled(!player.hasLive) }
                 }

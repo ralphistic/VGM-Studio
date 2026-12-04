@@ -23,6 +23,11 @@ jobs:
           cmake --build vendor/host --parallel 3
           swiftc -import-objc-header Sources/Bridge.h -I vendor/gme/gme Sources/FMScore.swift Sources/RollMath.swift Sources/StudioProject.swift Sources/WaveExport.swift Sources/SPCAnalysis.swift Sources/BRRInstrument.swift Sources/FMSPCReplacement.swift Sources/SPCTiming.swift Sources/SPCPlaybackProfile.swift Sources/SPCStreamingExport.swift Sources/VGZImport.swift Sources/SPCRollGrid.swift Sources/SoundFontBank.swift Tests/main.swift -L vendor/host/gme -lgme -lc++ -lz -o /tmp/vgm-regression
           /tmp/vgm-regression
+      - name: Render two original SoundFont presets offline
+        run: |
+          python3 Tests/SoundFont/fixture.py /tmp/vgm-test.sf2
+          swiftc Sources/SoundFontBank.swift Sources/SoundFontSampler.swift Tests/SoundFont/main.swift -o /tmp/vgm-sf2-tests
+          /tmp/vgm-sf2-tests /tmp/vgm-test.sf2
       - name: Compile and package
         run: |
           xcodegen generate
