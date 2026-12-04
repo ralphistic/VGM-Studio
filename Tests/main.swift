@@ -502,3 +502,14 @@ let streamedEnd = try snesWindow(longSNESWAV,(longProfile.frames-4)..<longProfil
 require(rms(streamedLate,0,3000)>20 && streamedEnd.suffix(2).allSatisfy { $0==0 }, "Late SPC edit or metadata ending fade missing")
 try FileManager.default.removeItem(at: testDir)
 print("PASS: 1,024-frame SPC windows, tagged length and fade, late trace and mixed timing/FM edit in an 82-second WAV")
+
+try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: false)
+let originalSPCURL = testDir.appendingPathComponent("full-original-spc.wav")
+let originalSPCResult = try SPCStreamingExport.render(taggedSPC,profile:longProfile,to:originalSPCURL)
+let originalLateNative = try snesWindow(originalSPCURL,(lateOnset+1600)..<(lateOnset+4800))
+let originalFadeEnd = try snesWindow(originalSPCURL,(longProfile.frames-4)..<longProfile.frames)
+require(originalSPCResult.seconds == 82 && rms(originalLateNative,0,3000)>20 && originalFadeEnd.suffix(2).allSatisfy{$0==0},
+        "Original long SPC fallback playback file lost late music or the tagged fade")
+require(originalLateNative != streamedLate, "Late edits did not change the full-length WAV")
+try FileManager.default.removeItem(at: testDir)
+print("PASS: original 82-second SPC playback WAV, audible late section, and independent edited WAV")
