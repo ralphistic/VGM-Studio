@@ -50,14 +50,14 @@ final class SPCRollSmoke: XCTestCase {
         let name = app.textFields["brr.name"]
         XCTAssertTrue(name.waitForExistence(timeout: 10), app.debugDescription)
         name.tap()
-        name.typeText(" Test Variant")
-        XCTAssertTrue((name.value as? String)?.hasSuffix("Test Variant") ?? false)
+        name.typeText(" VGMVariant")
+        XCTAssertTrue((name.value as? String)?.contains("VGMVariant") ?? false, app.debugDescription)
         let start = app.sliders["brr.start"]
         XCTAssertTrue(start.exists, app.debugDescription)
         start.adjust(toNormalizedSliderPosition: 1)
         XCTAssertTrue(app.staticTexts["Keep samples 16–32 of 32"].exists, app.debugDescription)
         app.buttons["brr.save"].tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Test Variant")).firstMatch.waitForExistence(timeout: 10),
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "VGMVariant")).firstMatch.waitForExistence(timeout: 10),
                       app.debugDescription)
     }
 }

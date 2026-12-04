@@ -89,15 +89,17 @@ struct BRRInstrument: Identifiable, Codable, Equatable, Sendable {
         let start = 0x1000, loop = start + (sample.loop ?? 0)
         spc.replaceSubrange(0x500..<0x504, with: [0,0x10,UInt8(truncatingIfNeeded: loop),UInt8(loop >> 8)])
         spc.replaceSubrange(0x1100..<(0x1100 + sample.bytes.count), with: sample.bytes)
-        let release = min(releaseLimit, Double(shape?.releaseMS ?? 0) / 1_000)
-        var pcm = try SPCAnalysis.render(Data(spc), seconds: duration + release, shifts: [:])
-        if let shape {
-            let end = Int((duration * 32_000).rounded())
-            for frame in 0..<(pcm.count / 2) {
-                let gain = shape.gain(at: frame, noteOff: end)
-                pcm[frame * 2] = Int16((Double(pcm[frame * 2]) * gain).rounded())
-                pcm[frame * 2 + 1] = Int16((Double(pcm[frame * 2 + 1]) * gain).rounded())
-            }
+        guard let shape else { return try SPCAnalysis.render(Data(spc), seconds: duration, shifts: [:]) }
+        // Quantize the gate and tail separately so floating-point sums cannot add a frame.
+        let end = max(1, Int((min(60, duration) * 32_000).rounded()))
+        let tail = min(shape.releaseMS * 32, Int((min(0.5, releaseLimit) * 32_000).rounded()))
+        let total = min(1_920_000, end + tail)
+        var pcm = try SPCAnalysis.render(Data(spc), seconds: Double(total) / 32_000, shifts: [:])
+        if pcm.count > total * 2 { pcm.removeLast(pcm.count - total * 2) }
+        for frame in 0..<(pcm.count / 2) {
+            let gain = shape.gain(at: frame, noteOff: end)
+            pcm[frame * 2] = Int16((Double(pcm[frame * 2]) * gain).rounded())
+            pcm[frame * 2 + 1] = Int16((Double(pcm[frame * 2 + 1]) * gain).rounded())
         }
         return pcm
     }

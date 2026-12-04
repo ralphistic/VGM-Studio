@@ -34,6 +34,8 @@ struct BRRInstrumentEditor: View {
             Form {
                 Section("Instrument") {
                     TextField("Instrument name", text: $instrument.name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .accessibilityIdentifier("brr.name")
                     Stepper("Root MIDI note: \(instrument.root)", value: $instrument.root, in: 0...127)
                 }

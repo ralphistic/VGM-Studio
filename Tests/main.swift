@@ -362,9 +362,12 @@ var malformed = shaped
 malformed.shape?.endBlock = Int.max
 require(!malformed.valid, "Invalid BRR range accepted")
 let shapedPCM = try shaped.voice(midi: 60, duration: 0.2)
-require(shapedPCM.count == 19_200 && rms(shapedPCM, 20, 300) < rms(brrHigher, 20, 300) * 0.3 &&
-        rms(shapedPCM, 6600, 7100) > 10 && rms(shapedPCM, 9350, 9580) < rms(shapedPCM, 6600, 7100) * 0.3,
-        "The rendered ADSR attack or release differs from the editor")
+require(shapedPCM.count == 19_200, "ADSR render must use the precise gate plus release frame count: \(shapedPCM.count / 2)")
+let attackLevel = rms(shapedPCM, 20, 300), originalAttack = rms(brrHigher, 20, 300)
+let releaseLevel = rms(shapedPCM, 6600, 7100), releaseEnd = rms(shapedPCM, 9350, 9580)
+require(attackLevel < originalAttack * 0.3, "ADSR attack did not ramp: \(attackLevel) vs \(originalAttack)")
+require(releaseLevel > 10 && releaseEnd < releaseLevel * 0.3,
+        "ADSR release did not fade: early \(releaseLevel), late \(releaseEnd)")
 let shapeLibrary = BRRInstrument.library(try JSONEncoder().encode([reusable, shaped, malformed]))
 require(shapeLibrary == [reusable, shaped], "Shaped library serialization or validation failed")
 let originalShapedSwaps = [StudioBRRAssignment(ids: mixIDs, instrument: shaped)]
