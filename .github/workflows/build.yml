@@ -35,3 +35,40 @@ jobs:
         with:
           name: VGMStudio-unsigned
           path: VGMStudio-unsigned.ipa
+  simulator-smoke:
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Build playback core for iPhone Simulator
+        run: |
+          mkdir -p vendor
+          git clone https://github.com/libgme/game-music-emu.git vendor/gme
+          git -C vendor/gme checkout e5088858f504c200a65b798fa9553dabff089458
+          sh Native/install-spc-hook.sh vendor/gme/gme
+          cmake -S vendor/gme -B vendor/sim -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
+          cmake --build vendor/sim --parallel 4
+          xcodegen generate
+      - name: Launch iPhone and exercise compressed-track edit
+        run: |
+          device="$(xcrun simctl list devices available --json | python3 -c '
+          import json,sys
+          for runtime, devices in sorted(json.load(sys.stdin)["devices"].items(),reverse=True):
+              if "iOS-" in runtime:
+                  for device in devices:
+                      if device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          sys.exit(0)
+          sys.exit("No iPhone Simulator runtime available")
+          ')"
+          test -n "$device"
+          xcrun simctl boot "$device" || xcrun simctl list devices booted
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath sim-build -parallel-testing-enabled NO -resultBundlePath VGZSmoke.xcresult LIBRARY_SEARCH_PATHS="$PWD/vendor/sim/gme" test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: VGZ-iPhone-smoke-results
+          path: VGZSmoke.xcresult
+          if-no-files-found: ignore

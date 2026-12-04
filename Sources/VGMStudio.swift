@@ -55,6 +55,10 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var soloed: Set<Int> = []
     var hasLive: Bool { live != nil }
     private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
+    var hasArrangementEdits: Bool {
+        if let score { return score.notes != editedNotes || !brrGroups.isEmpty }
+        return !spcShifts.isEmpty || !spcTiming.isEmpty || !fmGroups.isEmpty
+    }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
     func solo(_ i:Int) { soloed = RollMath.exclusiveSolo(soloed,i); live?.setMask(muteMask) }
     func clearMix() { muted=[];soloed=[];live?.setMask(0) }
@@ -355,6 +359,36 @@ struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
     @State private var pickerStatus = "Choose a music file"
+    @State private var forwardedURL: URL?
+    @State private var confirmForwarded = false
+
+    private func requestOpen(_ url: URL) {
+        if player.hasArrangementEdits {
+            forwardedURL = url
+            confirmForwarded = true
+        } else { openMusic(url) }
+    }
+
+    private func openMusic(_ url: URL) {
+        guard !player.busy else { pickerStatus = "Wait for the current file to finish loading, then open this file again."; return }
+        pickerStatus = "Selected: " + url.lastPathComponent
+        Task { await player.load(url) }
+    }
+
+    #if DEBUG
+    private func runImportSmokeIfRequested() async {
+        guard let encoded = ProcessInfo.processInfo.environment["VGM_STUDIO_UI_FIXTURE"],
+              encoded.count <= 160_000, let data = Data(base64Encoded: encoded) else { return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        do {
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+            let url = dir.appendingPathComponent("Simulator Smoke.vgz")
+            try data.write(to:url)
+            await player.load(url)
+        } catch { pickerStatus = error.localizedDescription }
+    }
+    #endif
     private let timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
     var body: some View {
         NavigationStack {
@@ -398,13 +432,28 @@ struct StudioView: View {
                 importing = false
                 switch result {
                 case .success(let url):
-                    pickerStatus = "Selected: " + url.lastPathComponent
-                    Task { await player.load(url) }
+                    requestOpen(url)
                 case .failure(let error):
                     pickerStatus = error.localizedDescription
                 }
             }
         }.onReceive(timer) { _ in player.sync() }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            requestOpen(url)
+        }
+        .confirmationDialog("Open another file?", isPresented: $confirmForwarded, titleVisibility: .visible) {
+            Button("Open file") {
+                if let forwardedURL { openMusic(forwardedURL) }
+                forwardedURL = nil
+            }
+            Button("Cancel", role: .cancel) { forwardedURL = nil }
+        } message: {
+            Text("Save the current arrangement first if you want to keep its edits.")
+        }
+        #if DEBUG
+        .task { await runImportSmokeIfRequested() }
+        #endif
     }
 }
 

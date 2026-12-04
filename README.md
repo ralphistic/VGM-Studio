@@ -7,3 +7,5 @@ On iPhone, use **Open music or project** to select VGM, VGZ, SPC or a saved proj
 GitHub Actions runs the host audio/project regression suite and packages an unsigned iPhone IPA for Feather. Use bundle identifier `com.ralphistic.vgmstudio`. Do not commit personal music fixtures.
 
 SNES WAV export uses bounded PCM blocks with scratch files for note-timing deltas and replacement voices. Use the 15- or 30-second timeline window to work near the end of a long track.
+
+The iPhone Simulator smoke test launches a synthetic compressed track through the app's import route, opens the piano roll, selects its note, and verifies that transposing changes the shown pitch. The import hook is compiled only in Debug.

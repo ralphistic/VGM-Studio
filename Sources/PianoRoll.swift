@@ -22,6 +22,14 @@ struct PianoRoll: View {
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
     private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus || (focus == 7 && $0.channel >= 8)} }
+    private var selectionLabel: String {
+        guard selected.count == 1, let id = selected.first,
+              let note = player.editedNotes.first(where: { $0.id == id }),
+              RollMath.pitched(note.channel) else { return "\(selected.count)" }
+        let midi = min(127,max(0,Int(note.pitch.rounded()) + note.shift))
+        let names = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"]
+        return names[midi % 12] + String(midi / 12 - 1)
+    }
     private var seconds: Double { max(1,max(Double(score.duration)/44100,player.duration)) }
     private func record(_ old:[FMNote]) {
         guard old != player.editedNotes else {return}
@@ -71,7 +79,7 @@ struct PianoRoll: View {
                 Button("All"){selected=Set(visible.map{$0.id})}
                 Button("None"){selected=[]}
                 Spacer()
-                Text("\(selected.count)").font(.caption.monospacedDigit())
+                Text(selectionLabel).font(.caption.monospacedDigit()).accessibilityIdentifier("vgm.selection")
             }.buttonStyle(.bordered).font(.caption)
             if arrangement {
                 HStack {
@@ -93,7 +101,7 @@ struct PianoRoll: View {
                 .clipped()
             HStack {
                 Button("−1"){change(dp:-1)}
-                Button("+1"){change(dp:1)}
+                Button("+1"){change(dp:1)}.accessibilityIdentifier("vgm.transposeUp")
                 Button("←"){change(dt:-441)}
                 Button("→"){change(dt:441)}
                 Button("Delete",role:.destructive){

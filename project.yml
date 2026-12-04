@@ -7,6 +7,42 @@ targets:
     type: application
     platform: iOS
     sources: [Sources]
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleDisplayName: VGM Studio
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: VGM Studio music
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.ralphistic.vgmstudio.vgm, com.ralphistic.vgmstudio.vgz, com.ralphistic.vgmstudio.spc]
+          - CFBundleTypeName: VGM Studio project
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes: [com.ralphistic.vgmstudio.project]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.ralphistic.vgmstudio.vgm
+            UTTypeDescription: Video Game Music
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [vgm]
+          - UTTypeIdentifier: com.ralphistic.vgmstudio.vgz
+            UTTypeDescription: Compressed Video Game Music
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [vgz]
+          - UTTypeIdentifier: com.ralphistic.vgmstudio.spc
+            UTTypeDescription: SNES Sound Snapshot
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [spc]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.ralphistic.vgmstudio.project
+            UTTypeDescription: VGM Studio Editable Project
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [vgmstudio]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ralphistic.vgmstudio
@@ -19,3 +55,23 @@ targets:
         HEADER_SEARCH_PATHS: '$(SRCROOT)/vendor/gme/gme'
         LIBRARY_SEARCH_PATHS: '$(SRCROOT)/vendor/build/gme'
         OTHER_LDFLAGS: ['-lgme', '-lc++', '-lz']
+  VGMStudioUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: VGMStudio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ralphistic.vgmstudio.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: VGMStudio
+schemes:
+  VGMStudio:
+    build:
+      targets:
+        VGMStudio: all
+    test:
+      config: Debug
+      targets:
+        - VGMStudioUITests
