@@ -295,3 +295,10 @@ require(snesWave.count == 44 + 6400*4 && snesWave[24] == 0 && snesWave[25] == 12
 require(wavePCM(snesWave) == octaveSNES, "SNES WAV does not match rendered output")
 try FileManager.default.removeItem(at: testDir)
 print("PASS: native SNES octave transposition, unselected-note preservation, mute, and 32 kHz edited WAV")
+
+let snesProject = StudioProject(title: "SNES edit", source: soundSPC, notes: [], muted: [], soloed: [0], spcPitch: [0:12])
+let (reopenedSNES, genesisScore) = try StudioProject.openAny(snesProject.encode())
+require(reopenedSNES == snesProject && genesisScore == nil, "SNES project lost source or saved edits")
+let reopenedAudioSNES = try SPCAnalysis.render(reopenedSNES.source, seconds: 0.2, shifts: reopenedSNES.spcPitch ?? [:])
+require(reopenedAudioSNES == octaveSNES, "Reopened SNES project changed the edited sound")
+print("PASS: SNES project restores the original SPC, pitch edits, and mix")

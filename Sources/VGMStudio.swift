@@ -35,6 +35,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var score: FMScore?
     @Published var editedNotes: [FMNote] = []
     @Published var layout = StudioLayout()
+    @Published var spcShifts: [Int:Int] = [:]
     @Published var revision = 0
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
@@ -83,7 +84,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 let data = try Data(contentsOf: local, options: .mappedIfSafe)
                 let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
                 if isProject {
-                    let (project, score) = try StudioProject.open(data)
+                    let (project, score) = try StudioProject.openAny(data)
                     return (try renderWAV(project.source, to: out), score, nil, project.source, project, project.title)
                 }
                 let title = url.deletingPathExtension().lastPathComponent
@@ -101,6 +102,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 sourceData=source
                 muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
                 layout=restored?.layout ?? StudioLayout()
+                spcShifts=restored?.spcPitch ?? [:]
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
                 projectTitle = title
@@ -130,6 +132,19 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         return try await Task.detached(priority: .userInitiated) {
             try SPCAnalysis.analyze(sourceData, seconds: seconds)
         }.value
+    }
+    func saveSPCProject() async throws -> StudioShare {
+        guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
+        let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
+                                    muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts)
+        let url = try await Task.detached(priority: .userInitiated) {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let url = folder.appendingPathComponent("SNES - Editable Project.vgmstudio")
+            do { try project.encode().write(to: url, options: .atomic); return url }
+            catch { try? FileManager.default.removeItem(at: folder); throw error }
+        }.value
+        return StudioShare(url: url)
     }
     func exportSPCPreview(shifts: [Int:Int]) async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }

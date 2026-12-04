@@ -10,7 +10,7 @@ struct SPCInspection: View {
     @State private var selectedVoice = 0
     @State private var share: StudioShare?
     @State private var selected: SPCVoiceNote?
-    @State private var shifts: [Int:Int] = [:]
+    private var shifts: [Int:Int] { player.spcShifts }
     @State private var editedAudio: AVAudioPlayer?
     @State private var export: StudioShare?
     @State private var rendering = false
@@ -18,8 +18,8 @@ struct SPCInspection: View {
     private func transpose(_ delta: Int) {
         guard let selected else { return }
         let shift = min(24, max(-24, (shifts[selected.id] ?? 0) + delta))
-        if shift == 0 { shifts.removeValue(forKey: selected.id) }
-        else { shifts[selected.id] = shift }
+        if shift == 0 { player.spcShifts.removeValue(forKey: selected.id) }
+        else { player.spcShifts[selected.id] = shift }
         editedAudio?.stop()
         export = nil
     }
@@ -68,6 +68,12 @@ struct SPCInspection: View {
                     Button("Play edited preview") { Task { await preview(play: true) } }.disabled(shifts.isEmpty || rendering)
                     if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
                     Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(shifts.isEmpty || rendering)
+                    Button("Save editable project") {
+                        Task {
+                            do { share = try await player.saveSPCProject() }
+                            catch { issue = error.localizedDescription }
+                        }
+                    }.disabled(rendering)
                     if rendering { ProgressView("Rendering the edited SPC…") }
                 }
                 Section("BRR samples") {
