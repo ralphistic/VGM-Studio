@@ -10,6 +10,9 @@ struct SPCInspection: View {
     @State private var selectedVoice = 0
     @State private var share: StudioShare?
     @State private var selected: SPCVoiceNote?
+    @GestureState private var dragPixels: CGFloat = 0
+    private var timing: [Int:SPCTimingEdit] { player.spcTiming }
+    private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || replacementPatch != nil }
     private var shifts: [Int:Int] { player.spcShifts }
     @State private var editedAudio: AVAudioPlayer?
     @State private var export: StudioShare?
@@ -44,6 +47,44 @@ struct SPCInspection: View {
         export = nil
     }
 
+    private func retime(_ note: SPCVoiceNote, move: Int = 0, resize: Int = 0) {
+        guard let result, player.fmAssignment?.id != note.id else { return }
+        let edit = (timing[note.id] ?? SPCTimingEdit()).updated(note, frames: Int(result.seconds * 32000), move: move, resize: resize)
+        guard timing[note.id] != nil || edit.isIdentity || timing.count < SPCTimingEdit.maxEdits else {
+            issue = "Use up to eight timing edits in this preview."
+            return
+        }
+        if edit.isIdentity { player.spcTiming.removeValue(forKey: note.id) }
+        else { player.spcTiming[note.id] = edit }
+        issue = nil
+        editedAudio?.stop()
+        export = nil
+    }
+
+    @ViewBuilder private func noteTimingControls(_ note: SPCVoiceNote, frames: Int) -> some View {
+        let bounds = (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
+        Text(String(format: "Start %.3fs · Length %.3fs", Double(bounds.lowerBound)/32000, Double(bounds.count)/32000))
+            .font(.caption.monospacedDigit())
+        if player.fmAssignment?.id == note.id {
+            Text("Clear this note’s FM swap to edit its timing.").font(.caption).foregroundStyle(.secondary)
+        } else {
+            HStack {
+                Button("Earlier") { retime(note, move: -800) }.accessibilityLabel("Move 25 milliseconds earlier")
+                Button("Later") { retime(note, move: 800) }.accessibilityLabel("Move 25 milliseconds later")
+                Spacer()
+                Button("Trim") { retime(note, resize: -800) }.accessibilityLabel("Shorten by 25 milliseconds")
+                Button("Restore") { retime(note, resize: 800) }.disabled((timing[note.id]?.trim ?? 0) == 0)
+                    .accessibilityLabel("Restore 25 milliseconds of the original note")
+            }.buttonStyle(.borderless).disabled(rendering)
+            if timing[note.id] != nil {
+                Button("Reset timing") {
+                    player.spcTiming.removeValue(forKey: note.id)
+                    export = nil; editedAudio?.stop()
+                }.disabled(rendering)
+            }
+        }
+    }
+
     @MainActor private func preview(play: Bool) async {
         guard !rendering else { return }
         rendering = true
@@ -53,7 +94,7 @@ struct SPCInspection: View {
             if let export { rendered = export }
             else {
                 rendered = try await player.exportSPCPreview(shifts: shifts, note: replacementNote,
-                                                             instrument: replacementPatch, root: replacementRoot)
+                                                             instrument: replacementPatch, root: replacementRoot, analysis: result)
                 export = rendered
             }
             if play {
@@ -72,7 +113,7 @@ struct SPCInspection: View {
                 Section("DSP trace") {
                     Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
                     if result.truncated { Text("Event limit reached; some events are not shown.") }
-                    Text("Tap a note to transpose it. Pitches are relative to each sample.").font(.caption).foregroundStyle(.secondary)
+                    Text("Tap to select. Drag the selected note to move it, or trim it below. Pitches are relative to each sample.").font(.caption).foregroundStyle(.secondary)
                     Picker("Voice", selection: $selectedVoice) {
                         ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
                     }
@@ -86,6 +127,7 @@ struct SPCInspection: View {
                             Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
                             Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
                         }.buttonStyle(.borderless).disabled(rendering)
+                        noteTimingControls(selected, frames: Int(result.seconds * 32000))
                     }
                 }
                 Section("Edited preview") {
@@ -99,7 +141,7 @@ struct SPCInspection: View {
                                     export = nil; editedAudio?.stop()
                                 }
                             }
-                        }.disabled(rendering)
+                        }.disabled(rendering || timing[selected.id] != nil)
                     }
                     if let replacementPatch {
                         Text("Replacement: " + replacementPatch.name)
@@ -110,9 +152,9 @@ struct SPCInspection: View {
                             .disabled(rendering)
                         Text("The FM swap uses the SNES note’s starting pitch and is included in the project and WAV.").font(.caption).foregroundStyle(.secondary)
                     }
-                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled((shifts.isEmpty && replacementPatch == nil) || rendering)
+                    Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
                     if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
-                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled((shifts.isEmpty && replacementPatch == nil) || rendering)
+                    Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
                     Button("Save editable project") {
                         Task {
                             do { share = try await player.saveSPCProject() }
@@ -165,33 +207,65 @@ struct SPCInspection: View {
         let rateValues = notes.flatMap { note in note.pitch.map { tuned($0.rate, note: note) } }
         let low = log2(Double(max(1, rateValues.min() ?? 1)))
         let high = log2(Double(max(1, rateValues.max() ?? 1)))
+        let frames = max(1, Int(seconds * 32000))
         return Canvas { context, size in
-            let end = max(1, seconds * SPCAnalysis.clockRate)
-            func x(_ clock: Int64) -> CGFloat { CGFloat(Double(clock)/end) * size.width }
+            func x(_ frame: Int) -> CGFloat { CGFloat(frame) / CGFloat(frames) * size.width }
             func y(_ rate: Int) -> CGFloat {
                 let fraction = (log2(Double(max(1, rate))) - low) / max(high - low, 0.1)
                 return 12 + CGFloat(1 - fraction) * (size.height - 24)
             }
             for note in notes {
+                let edit = timing[note.id] ?? SPCTimingEdit()
+                let original = SPCTimingEdit.original(note, frames: frames)
+                let drag = note.id == selected?.id ? Int((Double(dragPixels / max(1, size.width)) * Double(frames)).rounded()) : 0
+                let span = edit.updated(note, frames: frames, move: drag).bounds(note, frames: frames)
                 var path = Path()
-                for (i, point) in note.pitch.enumerated() {
-                    if i == 0 { path.move(to: CGPoint(x: x(point.clock), y: y(tuned(point.rate, note: note)))) }
-                    else { path.addLine(to: CGPoint(x: x(point.clock), y: y(tuned(point.rate, note: note)))) }
+                var last = note.pitch.first?.rate ?? 0
+                path.move(to: CGPoint(x: x(span.lowerBound), y: y(tuned(last, note: note))))
+                for point in note.pitch.dropFirst() {
+                    let local = Int(point.clock / 32) - original.lowerBound
+                    if local >= span.count { break }
+                    last = point.rate
+                    path.addLine(to: CGPoint(x: x(span.lowerBound + local), y: y(tuned(last, note: note))))
                 }
-                let last = tuned(note.pitch.last?.rate ?? 0, note: note)
-                path.addLine(to: CGPoint(x: max(x(note.start) + 1, x(note.end)), y: y(last)))
+                path.addLine(to: CGPoint(x: max(x(span.lowerBound) + 1, x(span.upperBound)), y: y(tuned(last, note: note))))
                 context.stroke(path, with: .color(selected?.id == note.id ? .yellow : .teal), lineWidth: selected?.id == note.id ? 3 : 2)
             }
         }
         .frame(height: 100)
         .overlay {
             GeometryReader { geometry in
+                let width = max(1, geometry.size.width)
+                let tolerance = max(1, Int(8 / width * CGFloat(frames)))
                 Rectangle().fill(.clear).contentShape(Rectangle()).gesture(
-                    DragGesture(minimumDistance: 0).onEnded { event in
-                        let time = Int64(Double(event.location.x / max(1, geometry.size.width)) * seconds * SPCAnalysis.clockRate)
-                        selected = notes.first { $0.start <= time && $0.end >= time }
-                            ?? notes.min { abs($0.start - time) < abs($1.start - time) }
-                    }
+                    DragGesture(minimumDistance: 0)
+                        .updating($dragPixels) { event, offset, _ in
+                            guard !rendering, let selected, selected.voice == selectedVoice, player.fmAssignment?.id != selected.id,
+                                  abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
+                            let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
+                            let start = Int(event.startLocation.x / width * CGFloat(frames))
+                            if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
+                                offset = event.translation.width
+                            }
+                        }
+                        .onEnded { event in
+                            guard !rendering else { return }
+                            let start = Int(event.startLocation.x / width * CGFloat(frames))
+                            if abs(event.translation.width) > 4, abs(event.translation.width) > abs(event.translation.height) * 1.5,
+                               let selected, selected.voice == selectedVoice {
+                                let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
+                                if start >= span.lowerBound - tolerance && start <= span.upperBound + tolerance {
+                                    retime(selected, move: Int(event.translation.width / width * CGFloat(frames)))
+                                }
+                                return
+                            }
+                            guard abs(event.translation.height) < 5 else { return }
+                            func span(_ note: SPCVoiceNote) -> Range<Int> {
+                                (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
+                            }
+                            selected = notes.last { span($0).contains(start) }
+                                ?? notes.min { abs(span($0).lowerBound - start) < abs(span($1).lowerBound - start) }
+                        }
                 )
             }
         }

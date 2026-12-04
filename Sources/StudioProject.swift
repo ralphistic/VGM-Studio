@@ -35,14 +35,15 @@ struct StudioProject: Codable, Equatable {
     var muted: [Int]?
     var soloed: [Int]?
     var spcPitch: [Int:Int]?
+    var spcTiming: [Int:SPCTimingEdit]?
     var brrAssignment: StudioBRRAssignment?
     var fmAssignment: StudioFMAssignment?
 
     init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil, spcPitch: [Int:Int]? = nil,
-         brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil) {
+         brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil, spcTiming: [Int:SPCTimingEdit]? = nil) {
         self.version = 1; self.title = title; self.source = source; self.notes = notes
         self.layout = layout; self.muted = muted; self.soloed = soloed; self.spcPitch = spcPitch
-        self.brrAssignment = brrAssignment; self.fmAssignment = fmAssignment
+        self.brrAssignment = brrAssignment; self.fmAssignment = fmAssignment; self.spcTiming = spcTiming
     }
 
     func encode() throws -> Data {
@@ -68,6 +69,9 @@ struct StudioProject: Codable, Equatable {
         if let shifts = p.spcPitch {
             guard p.source.count >= 0x10180, p.source.starts(with: SPCAnalysis.signature), p.notes.isEmpty,
                   p.brrAssignment == nil, p.fmAssignment?.valid != false,
+                  (p.spcTiming?.count ?? 0) <= SPCTimingEdit.maxEdits,
+                  (p.spcTiming ?? [:]).allSatisfy({ (0..<100_000).contains($0.key) && $0.value.valid }),
+                  p.fmAssignment.map({ p.spcTiming?[$0.id] == nil }) != false,
                   shifts.count <= 100_000,
                   shifts.allSatisfy({ (0..<100_000).contains($0.key) && (-24...24).contains($0.value) })
             else { throw PlaybackError(message: "Invalid SNES project or pitch edits") }
@@ -91,7 +95,7 @@ struct StudioProject: Codable, Equatable {
                     : n.patch == original.patch
             else { throw PlaybackError(message: "Project contains invalid note edits") }
         }
-        guard p.fmAssignment == nil,
+        guard p.fmAssignment == nil, p.spcTiming == nil,
               p.brrAssignment.map({ assignment in
                   assignment.instrument.valid && assignment.ids.count <= 512
                       && assignment.ids.isSubset(of: Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id)))

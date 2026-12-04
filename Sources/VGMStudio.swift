@@ -36,6 +36,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var editedNotes: [FMNote] = []
     @Published var layout = StudioLayout()
     @Published var spcShifts: [Int:Int] = [:]
+    @Published var spcTiming: [Int:SPCTimingEdit] = [:]
     @Published var brrAssignment: StudioBRRAssignment?
     @Published var fmAssignment: StudioFMAssignment?
     @Published var revision = 0
@@ -105,6 +106,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
                 layout=restored?.layout ?? StudioLayout()
                 spcShifts=restored?.spcPitch ?? [:]
+                spcTiming=restored?.spcTiming ?? [:]
                 brrAssignment=restored?.brrAssignment; fmAssignment=restored?.fmAssignment
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
@@ -140,7 +142,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
                                     muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts,
-                                    fmAssignment: fmAssignment)
+                                    fmAssignment: fmAssignment, spcTiming: spcTiming)
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -150,12 +152,16 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         }.value
         return StudioShare(url: url)
     }
-    func exportSPCPreview(shifts: [Int:Int], note: SPCVoiceNote? = nil, instrument: FMInstrument? = nil, root: Int = 60) async throws -> StudioShare {
+    func exportSPCPreview(shifts: [Int:Int], note: SPCVoiceNote? = nil, instrument: FMInstrument? = nil, root: Int = 60, analysis: SPCAnalysis? = nil) async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
-        let seconds = duration, mask = UInt8(truncatingIfNeeded: muteMask)
+        let seconds = duration, mask = UInt8(truncatingIfNeeded: muteMask), timing = spcTiming
         let url = try await Task.detached(priority: .userInitiated) {
             let pcm: [Int16]
-            if let note, let instrument {
+            if !timing.isEmpty {
+                let snapshot = try analysis ?? SPCAnalysis.analyze(sourceData, seconds: seconds)
+                pcm = try SPCTimingMix.render(source: sourceData, analysis: snapshot, shifts: shifts, edits: timing,
+                                              muteMask: mask, fmNote: note, fm: instrument, root: root)
+            } else if let note, let instrument {
                 pcm = try FMSPCReplacement.preview(source: sourceData, seconds: seconds, note: note, shifts: shifts,
                                                    muteMask: mask, instrument: instrument, root: root)
             } else {
