@@ -3,28 +3,57 @@ import Foundation
 enum FMSPCReplacement {
     static func preview(source: Data, seconds: Double, note: SPCVoiceNote, shifts: [Int:Int],
                         muteMask: UInt8, instrument: FMInstrument, root: Int, excluding: Set<Int> = []) throws -> [Int16] {
-        guard instrument.valid, (0...127).contains(root), let first = note.pitch.first, first.rate > 0,
-              muteMask & (1 << UInt8(note.voice)) == 0 else {
-            throw PlaybackError(message: "Choose an audible SNES note and a valid Genesis instrument")
-        }
-        let frames = Int((note.end - note.start) / 32)
-        guard frames > 0 else { throw PlaybackError(message: "Selected note has no audible duration") }
-        let pitch = Double(root) + 12 * log2(Double(first.rate) / 4096) + Double(shifts[note.id] ?? 0)
-        let nativeTicks = max(1, Int(Double(frames) / 32000 * 44100))
-        let patchNote = FMNote(id: 0, channel: 0, start: 0, end: nativeTicks, pitch: pitch, patch: instrument.patch)
-        let score = FMScore(notes: [patchNote], clock: 7_670_453, duration: nativeTicks)
-        let commands = try score.audition(channel: 0, edited: [patchNote])
-        let pitched = try renderGMEPCM(commands, rate: 32000, frames: frames)
-        var mix = try SPCAnalysis.render(source, seconds: seconds, shifts: shifts, muteMask: muteMask, replace: excluding.union([note.id]))
-        let start = Int(note.start / 32)
-        let copy = min(frames, max(0, mix.count / 2 - start))
-        for frame in 0..<copy {
-            let fade = min(1, Double(copy - frame) / 160)
-            for channel in 0..<2 {
-                let index = (start + frame)*2+channel
-                mix[index] = Int16(clamping: Int(mix[index]) + Int((Double(pitched[frame*2+channel])*fade*0.7).rounded()))
+        try mix(source: source, seconds: seconds, notes: [note], shifts: shifts, muteMask: muteMask,
+                groups: [.init(ids: [note.id], instrument: instrument, root: root)], excluding: excluding)
+    }
+
+    static func mix(source: Data, seconds: Double, notes: [SPCVoiceNote], shifts: [Int:Int], muteMask: UInt8,
+                    groups: [StudioFMGroup], excluding: Set<Int> = []) throws -> [Int16] {
+        guard let assigned = StudioFMGroup.checkedIDs(groups), assigned.isDisjoint(with: excluding)
+        else { throw PlaybackError(message: "Invalid or overlapping Genesis swap groups") }
+        let target = notes.filter { assigned.contains($0.id) }
+        guard target.count == assigned.count else { throw PlaybackError(message: "A Genesis swap no longer matches an SNES note") }
+        let valid = target.filter { ($0.pitch.first?.rate ?? 0) > 0 }
+        guard valid.count == target.count else { throw PlaybackError(message: "Choose SNES notes with a valid starting pitch") }
+        let base = try SPCAnalysis.render(source, seconds: seconds, shifts: shifts, muteMask: muteMask,
+                                          replace: assigned.union(excluding))
+        guard !target.isEmpty else { return base }
+        var output = base.map(Int32.init)
+        let limit = base.count / 2
+        var patches: [Int:StudioFMGroup] = [:]
+        for group in groups { for id in group.ids { patches[id] = group } }
+        // One chip-render pass per voice. Note intervals stay on the original
+        // DSP clock; each note carries its own patch and sample-root tuning.
+        for voice in 0..<8 where muteMask & (1 << UInt8(voice)) == 0 {
+            let lane = target.filter { $0.voice == voice }
+            guard !lane.isEmpty else { continue }
+            let fmNotes: [FMNote] = lane.compactMap { note in
+                guard let patch = patches[note.id], let point = note.pitch.first else { return nil }
+                let start = Int(note.start * 44100 / 1_024_000)
+                let end = max(start + 1, Int(note.end * 44100 / 1_024_000))
+                let pitch = Double(patch.root) + 12 * log2(Double(point.rate) / 4096) + Double(shifts[note.id] ?? 0)
+                return FMNote(id: note.id, channel: 0, start: start, end: end, pitch: pitch, patch: patch.instrument.patch)
+            }
+            try Task.checkCancellation()
+            let song = FMScore(notes: fmNotes, clock: 7_670_453, duration: Int(Double(limit) * 44100 / 32000))
+            let commands = try song.audition(channel: 0, edited: fmNotes)
+            let layer = try renderGMEPCM(commands, rate: 32000, frames: limit)
+            for note in lane {
+                let start = Int(note.start / 32)
+                let end = min(limit, Int((note.end+31) / 32))
+                guard end > start else { continue }
+                for frame in start..<end {
+                    let fade = min(1, Double(end - frame) / 160)
+                    for side in 0..<2 {
+                        let i = frame*2+side
+                        output[i] += Int32((Double(layer[i])*fade*0.7).rounded())
+                    }
+                }
             }
         }
-        return mix
+        let peak = output.reduce(Int32(0)) { max($0, abs($1)) }
+        if peak <= Int16.max { return output.map { Int16($0) } }
+        let gain = Double(Int16.max)/Double(peak)
+        return output.map { Int16(clamping: Int((Double($0)*gain).rounded())) }
     }
 }

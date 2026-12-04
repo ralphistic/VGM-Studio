@@ -106,8 +106,12 @@ struct PianoRoll: View {
                 Menu("More") {
                     Button("Save editable project") { Task { share = await player.prepareExport(project: true) } }
                     Button("Export edited WAV") { Task { share = await player.prepareExport(project: false) } }
-                    if player.brrAssignment != nil {
-                        Button("Remove SNES instrument swap") { player.stop(); player.brrAssignment = nil }
+                    if !player.brrGroups.isEmpty {
+                        Button("Clear swaps on selected notes") {
+                            player.stop()
+                            player.brrGroups = StudioBRRAssignment.removing(selected, from: player.brrGroups)
+                        }.disabled(selected.isEmpty)
+                        Button("Clear all SNES swaps", role: .destructive) { player.stop(); player.brrGroups = [] }
                     }
                     Button("Preview SNES instrument swap") { showBRR = true }
                         .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })

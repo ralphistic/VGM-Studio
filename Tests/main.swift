@@ -392,3 +392,51 @@ require(rms(sustainedPCM, finiteEnd+600, finiteEnd+2100)>100, "Native DSP hold d
 let heldPitch = hz(sustainedPCM, start:finiteEnd+600, end:finiteEnd+2100)
 require(abs(heldPitch/originalHz - 1) < 0.05, "Native hold changed pitch")
 print("PASS: hardware-DSP sustain extension past the original SPC key-off at unchanged pitch")
+
+func phraseSPC() -> Data {
+    var spc = [UInt8](audibleSPC())
+    // A second voice uses the same native BRR but differs in pitch and panning.
+    spc[0x10110] = 40; spc[0x10111] = 110
+    spc[0x10113] = 12; spc[0x10114] = 2; spc[0x10117] = 127
+    var cpu: [UInt8] = []
+    func dsp(_ reg: UInt8, _ value: UInt8) { cpu += [0x8f,reg,0xf2,0x8f,value,0xf3] }
+    func wait(_ count: Int) { for _ in 0..<count { cpu += [0xcd,0,0x1d,0xd0,0xfd] } }
+    dsp(0x4c,3); wait(27); dsp(0x5c,3); wait(24); dsp(0x5c,0)
+    dsp(0x4c,1); wait(25); dsp(0x5c,1); cpu += [0x2f,0xfe]
+    spc.replaceSubrange(0x300..<(0x300+cpu.count),with: cpu)
+    return Data(spc)
+}
+let phraseSource = phraseSPC()
+let phraseTrace = try SPCAnalysis.analyze(phraseSource, seconds: 0.2)
+let phraseVoice0 = phraseTrace.notes.filter { $0.voice == 0 }
+let phraseVoice1 = phraseTrace.notes.filter { $0.voice == 1 }
+require(phraseVoice0.count == 2 && phraseVoice1.count == 1, "Whole-voice fixture was not traced")
+let voice0IDs = Set(phraseVoice0.map(\.id))
+let voice1IDs = Set(phraseVoice1.map(\.id))
+let instrumentA = FMInstrument(name: "Phrase FM", patch: n.patch)
+let instrumentB = FMInstrument(name: "Other FM", patch: n.patch)
+let assignedA = StudioFMGroup(ids: voice0IDs, instrument: instrumentA, root: 60)
+let assignedB = StudioFMGroup(ids: voice1IDs, instrument: instrumentB, root: 72)
+let multiGroups = StudioFMGroup.applying(assignedB, to: [assignedA])
+require(multiGroups.count == 2 && StudioFMGroup.checkedIDs(multiGroups) == voice0IDs.union(voice1IDs), "Applying a second FM patch lost the first voice")
+let switched = StudioFMGroup.applying(.init(ids: [phraseVoice0[0].id], instrument: instrumentB, root: 72), to: multiGroups)
+require(switched.count == 2 && switched.contains { $0.ids == [phraseVoice0[1].id] && $0.instrument == instrumentA }, "Partial overwrite removed neighboring FM notes")
+require(StudioFMGroup.checkedIDs([assignedA, assignedA]) == nil, "Overlapping assignment groups accepted")
+let mixedPhrase = try FMSPCReplacement.mix(source: phraseSource, seconds: 0.2, notes: phraseTrace.notes, shifts: [:], muteMask: 0, groups: multiGroups)
+let onlyFirstPhrase = try FMSPCReplacement.mix(source: phraseSource, seconds: 0.2, notes: phraseTrace.notes, shifts: [:], muteMask: 0, groups: [assignedA])
+let phraseSecond = Int(phraseVoice0.last!.start/32)
+let phraseSecondEnd = Int(phraseVoice0.last!.end/32)
+require(mixedPhrase != onlyFirstPhrase, "Second assignment did not alter the combined mix")
+require(rms(mixedPhrase, phraseSecond+80, phraseSecondEnd-30)>20, "Second note of the phrase was not rendered")
+let groupedSPCProject = StudioProject(title: "Whole voice", source: phraseSource, notes: [], spcPitch: [:], fmGroups: multiGroups)
+let (reopenedGroupedSPC, _) = try StudioProject.openAny(groupedSPCProject.encode())
+require(reopenedGroupedSPC.resolvedFM == multiGroups && reopenedFM.resolvedFM.count == 1, "Grouped or older SNES swaps do not restore")
+let brOther = BRRInstrument(name: "Different root", brr: reusable.brr, loopByteOffset: reusable.loopByteOffset, root: 72)
+let secondBRR = StudioBRRAssignment(ids: [dualScore.notes.last!.id], instrument: brOther)
+let bothBRR = StudioBRRAssignment.applying(secondBRR, to: [storedSwap])
+let bothBRRClips = try BRRMixClip.replacements(bothBRR, notes: dualScore.notes, muteMask: 0)
+require(bothBRR.count == 2 && bothBRRClips.count == 2 && bothBRRClips[0].pcm != bothBRRClips[1].pcm, "Distinct Genesis BRR assignments did not render")
+let multiGenesis = StudioProject(title: "Several BRR voices", source: dualSource, notes: dualScore.notes, brrGroups: bothBRR)
+let (reopenedMultiGenesis, _) = try StudioProject.open(multiGenesis.encode())
+require(reopenedMultiGenesis.resolvedBRR == bothBRR && reopenedBRR.resolvedBRR == [storedSwap], "Grouped or older Genesis swaps do not restore")
+print("PASS: whole SNES phrase and voice rendering, independent swaps, partial reassignment, and old/new project compatibility")

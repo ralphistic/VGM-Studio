@@ -39,22 +39,21 @@ enum SPCTimingMix {
     /// actual sample bank, pitch changes and early DSP tail, instead of faking it.
     /// This is an audio edit preview: echo/modulation that crosses edit boundaries can differ.
     static func render(source: Data, analysis: SPCAnalysis, shifts: [Int:Int], edits: [Int:SPCTimingEdit],
-                       muteMask: UInt8, fmNote: SPCVoiceNote? = nil, fm: FMInstrument? = nil,
-                       root: Int = 60) throws -> [Int16] {
+                       muteMask: UInt8, fmGroups: [StudioFMGroup] = []) throws -> [Int16] {
         guard edits.count <= SPCTimingEdit.maxEdits,
               edits.allSatisfy({ (0..<100_000).contains($0.key) && $0.value.valid })
         else { throw PlaybackError(message: "Use at most eight valid SNES timing edits") }
         let editedIDs = Set(edits.filter { !$0.value.isIdentity }.keys)
-        guard editedIDs.isEmpty || fmNote.map({ !editedIDs.contains($0.id) }) != false else {
+        guard let fmIDs = StudioFMGroup.checkedIDs(fmGroups), fmIDs.isDisjoint(with: editedIDs) else {
             throw PlaybackError(message: "Clear the Genesis swap before retiming that same SNES note")
         }
         let notes = analysis.notes.filter { editedIDs.contains($0.id) }
         guard notes.count == editedIDs.count else { throw PlaybackError(message: "A saved timing edit no longer matches the detected notes") }
         let seconds = analysis.seconds
         let mix: [Int16]
-        if let fmNote, let fm {
-            mix = try FMSPCReplacement.preview(source: source, seconds: seconds, note: fmNote, shifts: shifts,
-                                               muteMask: muteMask, instrument: fm, root: root, excluding: editedIDs)
+        if !fmGroups.isEmpty {
+            mix = try FMSPCReplacement.mix(source: source, seconds: seconds, notes: analysis.notes, shifts: shifts,
+                                           muteMask: muteMask, groups: fmGroups, excluding: editedIDs)
         } else {
             mix = try SPCAnalysis.render(source, seconds: seconds, shifts: shifts, muteMask: muteMask, replace: editedIDs)
         }

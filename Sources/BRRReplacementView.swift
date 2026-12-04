@@ -35,17 +35,18 @@ struct BRRReplacementView: View {
                     }
                 }
                 Section("Full arrangement preview") {
-                    Text("The selected Genesis FM notes are replaced in this preview. The rest of the mix stays in place. Choose Apply to keep this swap when you save the project.").font(.caption)
+                    Text("This swap only changes the selected FM notes. Existing swaps elsewhere stay in the mix and in the project.").font(.caption)
                     Button("Render and play") { Task { await makePreview() } }.disabled(instrument == nil || busy)
                     if audio != nil { Button("Stop") { audio?.stop() } }
                     if let result {
                         Button("Share replacement WAV") { share = result }
                         Button("Apply to arrangement") {
                             guard let instrument else { return }
-                            let chosen = Set(player.editedNotes.filter { (0..<6).contains($0.channel) && ids.contains($0.id) }.map(\.id))
-                            player.brrAssignment = StudioBRRAssignment(ids: chosen, instrument: instrument)
-                            audio?.stop()
-                            dismiss()
+                            do {
+                                player.brrGroups = try player.proposedBRRGroups(instrument: instrument, selected: ids)
+                                audio?.stop()
+                                dismiss()
+                            } catch { self.error = error.localizedDescription }
                         }
                     }
                     if busy { ProgressView("Rendering replacement…") }
@@ -66,7 +67,11 @@ struct BRRReplacementView: View {
         do {
             let preview: StudioShare
             if let result { preview = result }
-            else { preview = try await player.exportBRRReplacement(instrument: instrument, selected: ids); result = preview }
+            else {
+                let groups = try player.proposedBRRGroups(instrument: instrument, selected: ids)
+                preview = try await player.exportBRRReplacement(groups: groups)
+                result = preview
+            }
             player.stop()
             audio?.stop()
             let next = try AVAudioPlayer(contentsOf: preview.url)

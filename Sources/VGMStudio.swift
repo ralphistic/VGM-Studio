@@ -37,8 +37,8 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var layout = StudioLayout()
     @Published var spcShifts: [Int:Int] = [:]
     @Published var spcTiming: [Int:SPCTimingEdit] = [:]
-    @Published var brrAssignment: StudioBRRAssignment?
-    @Published var fmAssignment: StudioFMAssignment?
+    @Published var brrGroups: [StudioBRRAssignment] = []
+    @Published var fmGroups: [StudioFMGroup] = []
     @Published var revision = 0
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
@@ -107,7 +107,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 layout=restored?.layout ?? StudioLayout()
                 spcShifts=restored?.spcPitch ?? [:]
                 spcTiming=restored?.spcTiming ?? [:]
-                brrAssignment=restored?.brrAssignment; fmAssignment=restored?.fmAssignment
+                brrGroups=restored?.resolvedBRR ?? []; fmGroups=restored?.resolvedFM ?? []
                 score = parsed
                 editedNotes = restored?.notes ?? parsed?.notes ?? []
                 projectTitle = title
@@ -142,7 +142,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
                                     muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts,
-                                    fmAssignment: fmAssignment, spcTiming: spcTiming)
+                                    spcTiming: spcTiming, fmGroups: fmGroups)
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -152,18 +152,16 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         }.value
         return StudioShare(url: url)
     }
-    func exportSPCPreview(shifts: [Int:Int], note: SPCVoiceNote? = nil, instrument: FMInstrument? = nil, root: Int = 60, analysis: SPCAnalysis? = nil) async throws -> StudioShare {
+    func exportSPCPreview(analysis: SPCAnalysis? = nil) async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let seconds = duration, mask = UInt8(truncatingIfNeeded: muteMask), timing = spcTiming
+        let swaps = fmGroups, shifts = spcShifts
         let url = try await Task.detached(priority: .userInitiated) {
             let pcm: [Int16]
-            if !timing.isEmpty {
+            if !timing.isEmpty || !swaps.isEmpty {
                 let snapshot = try analysis ?? SPCAnalysis.analyze(sourceData, seconds: seconds)
                 pcm = try SPCTimingMix.render(source: sourceData, analysis: snapshot, shifts: shifts, edits: timing,
-                                              muteMask: mask, fmNote: note, fm: instrument, root: root)
-            } else if let note, let instrument {
-                pcm = try FMSPCReplacement.preview(source: sourceData, seconds: seconds, note: note, shifts: shifts,
-                                                   muteMask: mask, instrument: instrument, root: root)
+                                              muteMask: mask, fmGroups: swaps)
             } else {
                 pcm = try SPCAnalysis.render(sourceData, seconds: seconds, shifts: shifts, muteMask: mask)
             }
@@ -175,14 +173,33 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         }.value
         return StudioShare(url: url)
     }
-    func exportBRRReplacement(instrument: BRRInstrument, selected: Set<Int>, allowSilent: Bool = false) async throws -> StudioShare {
+    private var availableFMIDs: Set<Int> { Set(editedNotes.filter { (0..<6).contains($0.channel) }.map(\.id)) }
+
+    private var activeBRRGroups: [StudioBRRAssignment] {
+        let available = availableFMIDs
+        return brrGroups.compactMap {
+            let ids = $0.ids.intersection(available)
+            return ids.isEmpty ? nil : StudioBRRAssignment(ids: ids, instrument: $0.instrument)
+        }
+    }
+    func proposedBRRGroups(instrument: BRRInstrument, selected: Set<Int>) throws -> [StudioBRRAssignment] {
+        let available = availableFMIDs
+        let chosen = selected.intersection(available)
+        guard !chosen.isEmpty else { throw PlaybackError(message: "Select Genesis FM notes first") }
+        let groups = StudioBRRAssignment.applying(.init(ids: chosen, instrument: instrument), to: activeBRRGroups)
+        guard StudioBRRAssignment.checkedIDs(groups, available: available) != nil
+        else { throw PlaybackError(message: "Use up to 32 swap groups and 512 swapped Genesis notes") }
+        return groups
+    }
+    func exportBRRReplacement(groups: [StudioBRRAssignment], allowSilent: Bool = false) async throws -> StudioShare {
         guard let sourceData, let score else { throw PlaybackError(message: "Open a Genesis arrangement first") }
         let notes = editedNotes, mask = muteMask
-        let chosen = Set(notes.filter { (0..<6).contains($0.channel) && selected.contains($0.id) }.map { $0.id })
-        guard !chosen.isEmpty, chosen.count <= 512 else { throw PlaybackError(message: "Select 1–512 Genesis FM notes") }
+        let available = availableFMIDs
+        guard let chosen = StudioBRRAssignment.checkedIDs(groups, available: available), !chosen.isEmpty
+        else { throw PlaybackError(message: "Select Genesis FM notes first") }
         let url = try await Task.detached(priority: .userInitiated) {
-            let clips = try BRRMixClip.replacement(instrument, notes: notes, ids: chosen, muteMask: mask)
-            guard allowSilent || !clips.isEmpty else { throw PlaybackError(message: "Selected notes are muted or have no audible duration") }
+            let clips = try BRRMixClip.replacements(groups, notes: notes, muteMask: mask)
+            guard allowSilent || !clips.isEmpty else { throw PlaybackError(message: "Selected swaps are muted or have no audible duration") }
             let remaining = notes.filter { !chosen.contains($0.id) }
             let data = try score.arrangement(source: sourceData, edited: remaining)
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -200,7 +217,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
         let settings = layout, muted = self.muted.sorted(), soloed = self.soloed.sorted()
-        let assignment = brrAssignment.map { StudioBRRAssignment(ids: $0.ids.intersection(Set(notes.map(\.id))), instrument: $0.instrument) }
+        let groups = activeBRRGroups
         busy = true; error = nil
         importStatus = project ? "Saving project…" : "Rendering edited WAV…"
         defer { busy = false }
@@ -214,14 +231,12 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                     let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
                     if project {
                         let out = folder.appendingPathComponent(name + ".vgmstudio")
-                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrAssignment: assignment).encode().write(to: out, options: .atomic)
+                        try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrGroups: groups).encode().write(to: out, options: .atomic)
                         return out
                     }
                     let out = folder.appendingPathComponent(name + " - Edited.wav")
-                    let replaced = assignment?.ids ?? []
-                    let clips = try assignment.map {
-                        try BRRMixClip.replacement($0.instrument, notes: notes, ids: replaced, muteMask: mask)
-                    } ?? []
+                    let replaced = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+                    let clips = try BRRMixClip.replacements(groups, notes: notes, muteMask: mask)
                     let data = try score.arrangement(source: sourceData, edited: notes.filter { !replaced.contains($0.id) })
                     let length = StudioTimeline.editedLength(original: score.duration, notes: notes)
                     _ = try renderWAV(data, to: out, muteMask: mask, frameLimit: length, exactLength: true, brrClips: clips)
@@ -240,12 +255,13 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func playArrangement(from time:Double? = nil) async {
         guard !busy, let sourceData else { return }
         let target=time ?? position
-        if let assignment = brrAssignment, !assignment.ids.isDisjoint(with: Set(editedNotes.map(\.id))) {
+        let groups = activeBRRGroups
+        if !groups.isEmpty {
             live?.pause(); audio?.pause()
             busy=true; error=nil; importStatus="Preparing instrument swap…"
             defer { busy=false }
             do {
-                let rendered=try await exportBRRReplacement(instrument: assignment.instrument, selected: assignment.ids, allowSilent: true)
+                let rendered=try await exportBRRReplacement(groups: groups, allowSilent: true)
                 let next=try AVAudioPlayer(contentsOf: rendered.url)
                 next.currentTime=min(next.duration,max(0,target))
                 guard next.prepareToPlay(), next.play() else { throw PlaybackError(message: "Unable to play the instrument swap") }

@@ -23,6 +23,73 @@ struct StudioFMAssignment: Codable, Equatable {
     var valid: Bool { (0..<100_000).contains(id) && (0...127).contains(root) && instrument.valid }
 }
 
+struct StudioFMGroup: Codable, Equatable {
+    static let maxNotes = 4096
+    static let maxGroups = 128
+    let ids: Set<Int>
+    let instrument: FMInstrument
+    let root: Int
+    var valid: Bool {
+        !ids.isEmpty && ids.count <= Self.maxNotes && ids.allSatisfy { (0..<100_000).contains($0) }
+            && (0...127).contains(root) && instrument.valid
+    }
+
+    static func removing(_ ids: Set<Int>, from groups: [Self]) -> [Self] {
+        groups.compactMap { group in
+            let kept = group.ids.subtracting(ids)
+            return kept.isEmpty ? nil : Self(ids: kept, instrument: group.instrument, root: group.root)
+        }
+    }
+
+    static func applying(_ change: Self, to groups: [Self]) -> [Self] {
+        var result = removing(change.ids, from: groups)
+        if let index = result.firstIndex(where: { $0.instrument == change.instrument && $0.root == change.root }) {
+            result[index] = Self(ids: result[index].ids.union(change.ids), instrument: change.instrument, root: change.root)
+        } else { result.append(change) }
+        return result
+    }
+
+    static func checkedIDs(_ groups: [Self]) -> Set<Int>? {
+        guard groups.count <= maxGroups else { return nil }
+        var found = Set<Int>()
+        for group in groups {
+            guard group.valid, found.isDisjoint(with: group.ids) else { return nil }
+            found.formUnion(group.ids)
+            if found.count > maxNotes { return nil }
+        }
+        return found
+    }
+}
+
+extension StudioBRRAssignment {
+    static let maxGroups = 32
+    static let maxNotes = 512
+    static func removing(_ ids: Set<Int>, from groups: [Self]) -> [Self] {
+        groups.compactMap { group in
+            let kept = group.ids.subtracting(ids)
+            return kept.isEmpty ? nil : Self(ids: kept, instrument: group.instrument)
+        }
+    }
+    static func applying(_ change: Self, to groups: [Self]) -> [Self] {
+        var result = removing(change.ids, from: groups)
+        if let index = result.firstIndex(where: { $0.instrument == change.instrument }) {
+            result[index] = Self(ids: result[index].ids.union(change.ids), instrument: change.instrument)
+        } else { result.append(change) }
+        return result
+    }
+    static func checkedIDs(_ groups: [Self], available: Set<Int>) -> Set<Int>? {
+        guard groups.count <= maxGroups else { return nil }
+        var found = Set<Int>()
+        for group in groups {
+            guard group.instrument.valid, !group.ids.isEmpty, group.ids.isSubset(of: available),
+                  found.isDisjoint(with: group.ids) else { return nil }
+            found.formUnion(group.ids)
+            if found.count > maxNotes { return nil }
+        }
+        return found
+    }
+}
+
 /// Portable, self-contained session. The original command stream stays byte-for-byte intact.
 struct StudioProject: Codable, Equatable {
     static let sourceLimit = 64 * 1024 * 1024
@@ -38,12 +105,23 @@ struct StudioProject: Codable, Equatable {
     var spcTiming: [Int:SPCTimingEdit]?
     var brrAssignment: StudioBRRAssignment?
     var fmAssignment: StudioFMAssignment?
+    var fmGroups: [StudioFMGroup]?
+    var brrGroups: [StudioBRRAssignment]?
+
+    var resolvedFM: [StudioFMGroup] {
+        fmGroups ?? fmAssignment.map { [StudioFMGroup(ids: [$0.id], instrument: $0.instrument, root: $0.root)] } ?? []
+    }
+    var resolvedBRR: [StudioBRRAssignment] {
+        brrGroups ?? brrAssignment.map { [$0] } ?? []
+    }
 
     init(title: String, source: Data, notes: [FMNote], layout: StudioLayout? = nil, muted: [Int]? = nil, soloed: [Int]? = nil, spcPitch: [Int:Int]? = nil,
-         brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil, spcTiming: [Int:SPCTimingEdit]? = nil) {
+         brrAssignment: StudioBRRAssignment? = nil, fmAssignment: StudioFMAssignment? = nil, spcTiming: [Int:SPCTimingEdit]? = nil,
+         fmGroups: [StudioFMGroup]? = nil, brrGroups: [StudioBRRAssignment]? = nil) {
         self.version = 1; self.title = title; self.source = source; self.notes = notes
         self.layout = layout; self.muted = muted; self.soloed = soloed; self.spcPitch = spcPitch
         self.brrAssignment = brrAssignment; self.fmAssignment = fmAssignment; self.spcTiming = spcTiming
+        self.fmGroups = fmGroups; self.brrGroups = brrGroups
     }
 
     func encode() throws -> Data {
@@ -68,10 +146,11 @@ struct StudioProject: Codable, Equatable {
         else { throw PlaybackError(message: "Project contains invalid lane or mix settings") }
         if let shifts = p.spcPitch {
             guard p.source.count >= 0x10180, p.source.starts(with: SPCAnalysis.signature), p.notes.isEmpty,
-                  p.brrAssignment == nil, p.fmAssignment?.valid != false,
+                  p.brrAssignment == nil, p.brrGroups == nil, p.fmAssignment?.valid != false,
+                  let fmIDs = StudioFMGroup.checkedIDs(p.resolvedFM),
+                  fmIDs.isDisjoint(with: Set((p.spcTiming ?? [:]).keys)),
                   (p.spcTiming?.count ?? 0) <= SPCTimingEdit.maxEdits,
                   (p.spcTiming ?? [:]).allSatisfy({ (0..<100_000).contains($0.key) && $0.value.valid }),
-                  p.fmAssignment.map({ p.spcTiming?[$0.id] == nil }) != false,
                   shifts.count <= 100_000,
                   shifts.allSatisfy({ (0..<100_000).contains($0.key) && (-24...24).contains($0.value) })
             else { throw PlaybackError(message: "Invalid SNES project or pitch edits") }
@@ -95,11 +174,8 @@ struct StudioProject: Codable, Equatable {
                     : n.patch == original.patch
             else { throw PlaybackError(message: "Project contains invalid note edits") }
         }
-        guard p.fmAssignment == nil, p.spcTiming == nil,
-              p.brrAssignment.map({ assignment in
-                  assignment.instrument.valid && assignment.ids.count <= 512
-                      && assignment.ids.isSubset(of: Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id)))
-              }) != false
+        guard p.fmAssignment == nil, p.fmGroups == nil, p.spcTiming == nil,
+              StudioBRRAssignment.checkedIDs(p.resolvedBRR, available: Set(p.notes.filter { (0..<6).contains($0.channel) }.map(\.id))) != nil
         else { throw PlaybackError(message: "Invalid cross-console assignment") }
         return (p, score)
     }

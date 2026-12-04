@@ -4,6 +4,10 @@ import AVFoundation
 
 /// Chip-derived preview with native pitch edits for captured SNES key-ons.
 struct SPCInspection: View {
+    private enum SwapScope: String, CaseIterable, Identifiable {
+        case note = "Note", phrase = "Phrase", voice = "Voice"
+        var id: Self { self }
+    }
     @ObservedObject var player: Player
     @State private var result: SPCAnalysis?
     @State private var issue: String?
@@ -12,16 +16,17 @@ struct SPCInspection: View {
     @State private var selected: SPCVoiceNote?
     @GestureState private var dragPixels: CGFloat = 0
     private var timing: [Int:SPCTimingEdit] { player.spcTiming }
-    private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || replacementPatch != nil }
+    private var hasEdits: Bool { !shifts.isEmpty || !timing.isEmpty || !player.fmGroups.isEmpty }
+    private var fmIDs: Set<Int> { player.fmGroups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) } }
+    @State private var scope = SwapScope.note
+    @State private var phraseStart: Int?
+    @State private var swapRoot = 60
     private var shifts: [Int:Int] { player.spcShifts }
     @State private var editedAudio: AVAudioPlayer?
     @State private var export: StudioShare?
     @State private var rendering = false
     @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
     @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
-    private var replacementNote: SPCVoiceNote? { result?.notes.first { $0.id == player.fmAssignment?.id } }
-    private var replacementPatch: FMInstrument? { player.fmAssignment?.instrument }
-    private var replacementRoot: Int { player.fmAssignment?.root ?? 60 }
     @State private var sampleSaved: String?
 
     private func save(_ sample: SPCSample) {
@@ -48,7 +53,7 @@ struct SPCInspection: View {
     }
 
     private func retime(_ note: SPCVoiceNote, move: Int = 0, resize: Int = 0) {
-        guard let result, player.fmAssignment?.id != note.id else { return }
+        guard let result, !fmIDs.contains(note.id) else { return }
         let edit = (timing[note.id] ?? SPCTimingEdit()).updated(note, frames: Int(result.seconds * 32000), move: move, resize: resize)
         guard timing[note.id] != nil || edit.isIdentity || timing.count < SPCTimingEdit.maxEdits else {
             issue = "Use up to eight timing edits in this preview."
@@ -65,7 +70,7 @@ struct SPCInspection: View {
         let bounds = (timing[note.id] ?? SPCTimingEdit()).bounds(note, frames: frames)
         Text(String(format: "Start %.3fs · Length %.3fs", Double(bounds.lowerBound)/32000, Double(bounds.count)/32000))
             .font(.caption.monospacedDigit())
-        if player.fmAssignment?.id == note.id {
+        if fmIDs.contains(note.id) {
             Text("Clear this note’s FM swap to edit its timing.").font(.caption).foregroundStyle(.secondary)
         } else {
             HStack {
@@ -93,8 +98,7 @@ struct SPCInspection: View {
             let rendered: StudioShare
             if let export { rendered = export }
             else {
-                rendered = try await player.exportSPCPreview(shifts: shifts, note: replacementNote,
-                                                             instrument: replacementPatch, root: replacementRoot, analysis: result)
+                rendered = try await player.exportSPCPreview(analysis: result)
                 export = rendered
             }
             if play {
@@ -121,6 +125,7 @@ struct SPCInspection: View {
         .navigationTitle("SNES voices")
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .onDisappear { editedAudio?.stop() }
+        .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil }
         .task {
             guard result == nil, issue == nil else { return }
             do { result = try await player.inspectSPC() }
@@ -153,27 +158,7 @@ struct SPCInspection: View {
 
     private var previewSection: some View {
         Section("Edited preview") {
-            if let selected, selected.voice == selectedVoice {
-                let patches = ((try? JSONDecoder().decode([FMInstrument].self, from: savedFM)) ?? []).filter(\.valid)
-                Menu("Replace selected note with Genesis FM") {
-                    if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
-                    ForEach(patches) { patch in
-                        Button(patch.name) {
-                            player.fmAssignment = StudioFMAssignment(id: selected.id, instrument: patch, root: replacementRoot)
-                            export = nil; editedAudio?.stop()
-                        }
-                    }
-                }.disabled(rendering || timing[selected.id] != nil)
-            }
-            if let replacementPatch {
-                Text("Replacement: " + replacementPatch.name)
-                Stepper("Sample root MIDI: \(replacementRoot)", value: Binding(get: { replacementRoot }, set: { value in
-                    player.fmAssignment?.root = value; export = nil; editedAudio?.stop()
-                }), in: 0...127).disabled(rendering)
-                Button("Clear replacement") { player.fmAssignment = nil; export = nil; editedAudio?.stop() }
-                    .disabled(rendering)
-                Text("The FM swap uses the SNES note’s starting pitch and is included in the project and WAV.").font(.caption).foregroundStyle(.secondary)
-            }
+            if let result { fmSwapControls(result) }
             Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
             if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
             Button("Share edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
@@ -184,6 +169,72 @@ struct SPCInspection: View {
                 }
             }.disabled(rendering)
             if rendering { ProgressView("Rendering the edited SPC…") }
+        }
+    }
+
+    private func scopedNotes(_ notes: [SPCVoiceNote]) -> [SPCVoiceNote] {
+        let voice = notes.filter { $0.voice == selectedVoice }
+        switch scope {
+        case .voice: return voice
+        case .note:
+            guard let selected, selected.voice == selectedVoice else { return [] }
+            return [selected]
+        case .phrase:
+            guard let phraseStart, let selected, selected.voice == selectedVoice else { return [] }
+            let range = min(phraseStart, selected.id)...max(phraseStart, selected.id)
+            return voice.filter { range.contains($0.id) }
+        }
+    }
+
+    private func changeSwaps(_ groups: [StudioFMGroup]) {
+        guard StudioFMGroup.checkedIDs(groups) != nil else {
+            issue = "Use up to 128 swap groups and 4,096 swapped SNES notes."
+            return
+        }
+        player.fmGroups = groups
+        export = nil
+        editedAudio?.stop()
+        issue = nil
+    }
+
+    @ViewBuilder private func fmSwapControls(_ result: SPCAnalysis) -> some View {
+        let patches = ((try? JSONDecoder().decode([FMInstrument].self, from: savedFM)) ?? []).filter(\.valid)
+        let target = scopedNotes(result.notes)
+        let eligible = Set(target.filter { timing[$0.id] == nil && ($0.pitch.first?.rate ?? 0) > 0 }.map(\.id))
+        let existing = Set(target.map(\.id)).intersection(fmIDs)
+        Picker("Swap scope", selection: $scope) {
+            ForEach(SwapScope.allCases) { option in Text(option.rawValue).tag(option) }
+        }.pickerStyle(.segmented).disabled(rendering)
+        if scope == .phrase {
+            Button(phraseStart == nil ? "Mark selected note as phrase start" : "Reset phrase start to selected note") {
+                phraseStart = selected?.id
+            }.disabled(selected == nil || rendering)
+            Text(phraseStart == nil ? "Select the first note, then mark it." : "Now tap the phrase’s last note.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if scope == .note, target.isEmpty { Text("Select a note above to swap it.").font(.caption) }
+        Stepper("Sample root MIDI: \(swapRoot)", value: $swapRoot, in: 0...127).disabled(rendering)
+        Menu("Apply Genesis FM to \(eligible.count) note(s)") {
+            if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
+            ForEach(patches) { patch in
+                Button(patch.name) {
+                    let group = StudioFMGroup(ids: eligible, instrument: patch, root: swapRoot)
+                    changeSwaps(StudioFMGroup.applying(group, to: player.fmGroups))
+                }
+            }
+        }.disabled(eligible.isEmpty || rendering)
+        if target.count > eligible.count {
+            Text("Notes with timing edits or no starting pitch are skipped.").font(.caption).foregroundStyle(.secondary)
+        }
+        if !existing.isEmpty {
+            Button("Clear swaps in this selection") {
+                changeSwaps(StudioFMGroup.removing(existing, from: player.fmGroups))
+            }.disabled(rendering)
+        }
+        if !fmIDs.isEmpty {
+            Text("\(fmIDs.count) notes have Genesis instruments. Purple shows swapped notes.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Clear all Genesis swaps", role: .destructive) { changeSwaps([]) }.disabled(rendering)
         }
     }
 
@@ -220,6 +271,7 @@ struct SPCInspection: View {
         let low = log2(Double(max(1, rateValues.min() ?? 1)))
         let high = log2(Double(max(1, rateValues.max() ?? 1)))
         let frames = max(1, Int(seconds * 32000))
+        let swapped = fmIDs
         return Canvas { context, size in
             func x(_ frame: Int) -> CGFloat { CGFloat(frame) / CGFloat(frames) * size.width }
             func y(_ rate: Int) -> CGFloat {
@@ -241,7 +293,7 @@ struct SPCInspection: View {
                     path.addLine(to: CGPoint(x: x(span.lowerBound + local), y: y(tuned(last, note: note))))
                 }
                 path.addLine(to: CGPoint(x: max(x(span.lowerBound) + 1, x(span.upperBound)), y: y(tuned(last, note: note))))
-                context.stroke(path, with: .color(selected?.id == note.id ? .yellow : .teal), lineWidth: selected?.id == note.id ? 3 : 2)
+                context.stroke(path, with: .color(selected?.id == note.id ? .yellow : swapped.contains(note.id) ? .purple : .teal), lineWidth: selected?.id == note.id ? 3 : 2)
             }
         }
         .frame(height: 100)
@@ -260,7 +312,7 @@ struct SPCInspection: View {
     private func timingGesture(_ notes: [SPCVoiceNote], frames: Int, width: CGFloat, tolerance: Int) -> some Gesture {
         DragGesture(minimumDistance: 0)
         .updating($dragPixels) { event, offset, _ in
-            guard !rendering, let selected, selected.voice == selectedVoice, player.fmAssignment?.id != selected.id,
+            guard !rendering, let selected, selected.voice == selectedVoice, !fmIDs.contains(selected.id),
                   abs(event.translation.width) > abs(event.translation.height) * 1.5 else { return }
             let span = (timing[selected.id] ?? SPCTimingEdit()).bounds(selected, frames: frames)
             let start = Int(event.startLocation.x / width * CGFloat(frames))

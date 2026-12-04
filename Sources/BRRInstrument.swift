@@ -46,6 +46,21 @@ struct BRRMixClip: Sendable {
     let frames: Int
     let pcm: [Int16]
 
+    static func replacements(_ groups: [StudioBRRAssignment], notes: [FMNote], muteMask: Int32) throws -> [Self] {
+        let replaced = groups.reduce(into: Set<Int>()) { $0.formUnion($1.ids) }
+        var frames = 0
+        for note in notes where replaced.contains(note.id) && (0..<6).contains(note.channel) && muteMask & (1 << note.channel) == 0 {
+            frames += max(0, note.end - note.start + note.resize)
+            if frames > 4_410_000 { throw PlaybackError(message: "Use shorter Genesis swap phrases") }
+        }
+        var result: [Self] = []
+        for group in groups {
+            try Task.checkCancellation()
+            result += try replacement(group.instrument, notes: notes, ids: group.ids, muteMask: muteMask)
+        }
+        return result
+    }
+
     static func replacement(_ instrument: BRRInstrument, notes: [FMNote], ids: Set<Int>, muteMask: Int32) throws -> [Self] {
         var clips: [Self] = [], budget = 0
         for voice in 0..<6 where muteMask & (1 << voice) == 0 {
