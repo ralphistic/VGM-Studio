@@ -69,6 +69,62 @@ final class VGZSmoke: XCTestCase {
         XCTAssertFalse(app.staticTexts["Selection cancelled"].exists)
     }
 
+    func testNativeFilesImportsAndRecoversFromInvalidMusic() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VGM_STUDIO_UI_FILES"] = "1"
+        app.launch()
+        let open = app.buttons["Open music or project"]
+        XCTAssertTrue(open.waitForExistence(timeout: 15), app.debugDescription)
+        open.tap()
+        tapPickedFile("Damaged Track", app: app)
+        XCTAssertTrue(app.staticTexts["studio.importError"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(open.isEnabled, app.debugDescription)
+        open.tap()
+        tapPickedFile("Playable Track", app: app)
+        let arrangement = app.buttons["Open arrangement & piano roll"]
+        XCTAssertTrue(arrangement.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.buttons["Play"].exists, app.debugDescription)
+        XCTAssertFalse(app.staticTexts["studio.importError"].exists, app.debugDescription)
+        capture("Studio - imported from native Files")
+    }
+
+    private func tapPickedFile(_ title: String, app: XCUIApplication) {
+        let titleQuery = NSPredicate(format: "label BEGINSWITH %@", title)
+        let row = app.staticTexts.matching(titleQuery).firstMatch
+        if !row.waitForExistence(timeout: 8) {
+            let folder = app.staticTexts["VGM Studio Test Files"].firstMatch
+            if !folder.isHittable {
+                let browse = app.buttons["Browse"].firstMatch
+                if browse.isHittable { browse.tap() }
+                let local = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "On My iPhone")).firstMatch
+                if local.waitForExistence(timeout: 5) && local.isHittable { local.tap() }
+                let directory = app.staticTexts["VGM Studio"].firstMatch
+                if directory.isHittable && !folder.isHittable { directory.tap() }
+            }
+            if folder.isHittable { folder.tap() }
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        row.tap()
+    }
+
+    func testDarkModeAndLargeTextFirstRun() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VGM_STUDIO_UI_DARK"] = "1"
+        app.launchEnvironment["VGM_STUDIO_UI_LARGE"] = "1"
+        app.launch()
+        let open = app.buttons["Open music or project"]
+        XCTAssertTrue(open.waitForExistence(timeout: 15), app.debugDescription)
+        if !open.isHittable { app.swipeUp() }
+        XCTAssertTrue(open.isHittable, app.debugDescription)
+        capture("Studio - welcome dark with large text")
+        let demo = app.buttons["Try the demo"]
+        if !demo.isHittable { app.swipeUp() }
+        XCTAssertTrue(demo.isHittable, app.debugDescription)
+        demo.tap()
+        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 15), app.debugDescription)
+        capture("Studio - player dark with large text")
+    }
+
     private func capture(_ name: String) {
         let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         image.name = name

@@ -506,6 +506,18 @@ struct StudioView: View {
     }
 
     #if DEBUG
+    private static func preparePickerFixture() -> URL? {
+        guard ProcessInfo.processInfo.environment["VGM_STUDIO_UI_FILES"] == "1" else { return nil }
+        do {
+            let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: true)
+            let dir = docs.appendingPathComponent("VGM Studio Test Files", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try StudioDemo.make().write(to: dir.appendingPathComponent("Playable Track.vgm"), options: .atomic)
+            try Data([0x76, 0x67, 0x6D]).write(to: dir.appendingPathComponent("Damaged Track.vgm"), options: .atomic)
+            return dir
+        } catch { return nil }
+    }
     private func runImportSmokeIfRequested() async {
         guard let encoded = ProcessInfo.processInfo.environment["VGM_STUDIO_UI_FIXTURE"],
               encoded.count <= 160_000, let data = Data(base64Encoded: encoded) else { return }
@@ -546,6 +558,7 @@ struct StudioView: View {
                     if let error = player.error ?? pickerStatus {
                         Label(error, systemImage: "exclamationmark.circle")
                             .font(.footnote).foregroundStyle(.red).padding(.horizontal, 4)
+                            .accessibilityIdentifier("studio.importError")
                     }
                 }
                 .frame(maxWidth: 620)
@@ -563,13 +576,19 @@ struct StudioView: View {
                     }
                 }
             }
-        }.sheet(isPresented: $importing, onDismiss: {
+        }.tint(StudioTheme.accent).sheet(isPresented: $importing, onDismiss: {
             if let url = pickerURL {
                 pickerURL = nil
                 requestOpen(url)
             }
         }) {
-            MusicDocumentPicker { result in
+            MusicDocumentPicker(startDirectory: {
+                #if DEBUG
+                return Self.preparePickerFixture()
+                #else
+                return nil
+                #endif
+            }()) { result in
                 switch result {
                 case .success(let url): pickerURL = url
                 case .failure(let error): pickerStatus = error.localizedDescription == "Selection cancelled" ? nil : error.localizedDescription
@@ -596,6 +615,10 @@ struct StudioView: View {
         }
         #if DEBUG
         .task { await runImportSmokeIfRequested() }
+        .preferredColorScheme(ProcessInfo.processInfo.environment["VGM_STUDIO_UI_DARK"] == "1" ? .dark : nil)
+        .dynamicTypeSize(ProcessInfo.processInfo.environment["VGM_STUDIO_UI_LARGE"] == "1"
+                         ? DynamicTypeSize.accessibility2...DynamicTypeSize.accessibility5
+                         : DynamicTypeSize.xSmall...DynamicTypeSize.accessibility5)
         #endif
     }
     private var welcome: some View {
@@ -695,10 +718,12 @@ struct StudioView: View {
 }
 
 struct MusicDocumentPicker: UIViewControllerRepresentable {
+    var startDirectory: URL? = nil
     let completion: (Result<URL, Error>) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(completion: completion) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        if let startDirectory { picker.directoryURL = startDirectory }
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker

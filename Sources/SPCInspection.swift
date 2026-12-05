@@ -29,6 +29,7 @@ struct SPCInspection: View {
         let available: Set<Int>
         let root: Int
     }
+    @State private var showSoundTools = false
     @State private var scope = SwapScope.note
     @State private var phraseStart: Int?
     @State private var swapRoot = 60
@@ -134,7 +135,7 @@ struct SPCInspection: View {
                 sampleSection(result)
                 brrLibrarySection
             } else if issue == nil {
-                ProgressView("Tracing the SNES sound chip…")
+                ProgressView("Preparing the arrangement…")
             }
             if let issue { Text(issue).foregroundStyle(.red) }
         }
@@ -147,9 +148,24 @@ struct SPCInspection: View {
                 player.stop(); editedAudio?.stop()
             }, onSave: save)
         }
-        .sheet(item: $soundFontSelection) { selection in
-            SoundFontSwapView(player: player, ids: selection.chosen, spcIDs: selection.available, root: selection.root,
-                              onApplied: { invalidateSwaps() })
+        .sheet(isPresented: $showSoundTools) {
+            NavigationStack {
+                if let result {
+                    List { Section("Replace the instrument") { fmSwapControls(result) } }
+                        .navigationTitle("Change sound")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showSoundTools = false }
+                            }
+                        }
+                        .sheet(item: $soundFontSelection) { selection in
+                            SoundFontSwapView(player: player, ids: selection.chosen,
+                                              spcIDs: selection.available, root: selection.root,
+                                              onApplied: { invalidateSwaps() })
+                        }
+                }
+            }.tint(StudioTheme.accent)
         }
         .onDisappear { editedAudio?.stop() }
         .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil; pitchFocus = nil; dragPreview = nil }
@@ -163,8 +179,8 @@ struct SPCInspection: View {
     private func traceSection(_ result: SPCAnalysis) -> some View {
         Section("Tracks & notes") {
             if result.truncated { Text("This track has more notes than can be shown.").font(.caption).foregroundStyle(.secondary) }
-            Picker("Voice", selection: $selectedVoice) {
-                ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
+            Picker("Track", selection: $selectedVoice) {
+                ForEach(0..<8) { index in Text("Track \(index + 1)").tag(index) }
             }
             Picker("Timeline view", selection: $timelineZoom) {
                 Text("Full").tag(0)
@@ -179,7 +195,7 @@ struct SPCInspection: View {
                     .font(.caption.monospacedDigit())
             }
             let notes = result.notes.filter { $0.voice == selectedVoice }
-            if notes.isEmpty { Text("No new key-ons on this voice") }
+            if notes.isEmpty { Text("No notes start on this track") }
             else { voiceRoll(notes, seconds: result.seconds) }
             if selected == nil {
                 Text("Tap a note. Drag up or down to change pitch, or sideways to move it.")
@@ -198,14 +214,21 @@ struct SPCInspection: View {
                     Button("−1") { transpose(-1) }.accessibilityLabel("Transpose down one semitone")
                     Button("+1") { transpose(1) }.accessibilityLabel("Transpose up one semitone")
                 }.buttonStyle(.borderless).disabled(rendering)
+                Button("Change sound", systemImage: "pianokeys") {
+                    if scope == .voice { scope = .note }
+                    showSoundTools = true
+                }
+                    .disabled(rendering)
                 noteTimingControls(selected, frames: Int(result.seconds * 32000))
             }
         }
     }
 
     private var previewSection: some View {
-        Section("Edited preview") {
-            if let result { fmSwapControls(result) }
+        Section("Playback & export") {
+            Button("Change sound for this track", systemImage: "pianokeys") {
+                scope = .voice; showSoundTools = true
+            }.disabled(rendering)
             Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
             if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
             Button("Export edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
@@ -266,7 +289,9 @@ struct SPCInspection: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         if scope == .note, target.isEmpty { Text("Select a note above to swap it.").font(.caption) }
-        Stepper("Sample root MIDI: \(swapRoot)", value: $swapRoot, in: 0...127).disabled(rendering)
+        DisclosureGroup("Fine-tune pitch matching") {
+            Stepper("Reference note (MIDI): \(swapRoot)", value: $swapRoot, in: 0...127).disabled(rendering)
+        }
         Menu("Apply Genesis FM to \(eligible.count) note(s)") {
             if patches.isEmpty { Text("Save an instrument from a Genesis song first") }
             ForEach(patches) { patch in
@@ -309,8 +334,8 @@ struct SPCInspection: View {
     }
 
     private func sampleSection(_ result: SPCAnalysis) -> some View {
-        Section("BRR samples") {
-            Text("Raw samples from the SPC’s starting memory. Banks loaded later may differ.").font(.caption).foregroundStyle(.secondary)
+        Section("Samples from this song") {
+            Text("Save a sample as an instrument to use in another song.").font(.caption).foregroundStyle(.secondary)
             if result.samples.isEmpty { Text("No complete samples found") }
             if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
             ForEach(result.samples) { sample in
@@ -345,7 +370,7 @@ struct SPCInspection: View {
     private var brrLibrarySection: some View {
         Section("Saved SNES instruments") {
             let library = BRRInstrument.library(savedBRR)
-            if library.isEmpty { Text("Save a BRR sample to reuse it in a Genesis arrangement.") }
+            if library.isEmpty { Text("Saved samples are available in Genesis arrangements.") }
             ForEach(library) { entry in
                 Button { editBRR = entry } label: { Label(entry.name, systemImage: "slider.horizontal.3") }
             }

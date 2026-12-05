@@ -66,6 +66,14 @@ final class SoundFontSmoke: XCTestCase {
         XCTAssertTrue(roll.waitForExistence(timeout: 20), app.debugDescription)
         roll.coordinate(withNormalizedOffset: CGVector(dx:0.28,dy:0.5)).tap()
         XCTAssertTrue(app.staticTexts["spc.pitchEdit"].waitForExistence(timeout: 5), app.debugDescription)
+        let changeSound = app.buttons["Change sound"]
+        if !changeSound.isHittable { app.swipeUp() }
+        XCTAssertTrue(changeSound.waitForExistence(timeout: 6), app.debugDescription)
+        let before = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        before.name = "Studio - SNES selected note"
+        before.lifetime = .keepAlways
+        add(before)
+        changeSound.tap()
         let swap = app.buttons["Assign SoundFont to 1 note(s)"]
         for _ in 0..<8 {
             if swap.exists && swap.isHittable { break }

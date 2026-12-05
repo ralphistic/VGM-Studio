@@ -37,6 +37,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/VGMStudio.app Payload/
           test -f Payload/VGMStudio.app/VGMStudio
           plist=Payload/VGMStudio.app/Info.plist
+          ! /usr/libexec/PlistBuddy -c 'Print UIFileSharingEnabled' "$plist" 2>/dev/null
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$GITHUB_RUN_NUMBER"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = '1.0.0'
           zip -qry VGMStudio-unsigned.ipa Payload
@@ -46,7 +47,7 @@ jobs:
           path: VGMStudio-unsigned.ipa
   simulator-smoke:
     runs-on: macos-15
-    timeout-minutes: 18
+    timeout-minutes: 23
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
