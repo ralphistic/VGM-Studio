@@ -43,6 +43,8 @@ struct SPCInspection: View {
     @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
     @State private var sampleSaved: String?
     @State private var editBRR: BRRInstrument?
+    @State private var showSamples = false
+    @State private var sampleShare: StudioShare?
 
     private func draft(_ sample: SPCSample) -> BRRInstrument {
         BRRInstrument(name: "\(player.filename) · Sample \(sample.id)", brr: sample.brr, loopByteOffset: sample.loopByteOffset)
@@ -134,8 +136,6 @@ struct SPCInspection: View {
             if let result {
                 traceSection(result)
                 previewSection
-                sampleSection(result)
-                brrLibrarySection
             } else if issue == nil {
                 ProgressView("Preparing the arrangement…")
             }
@@ -157,10 +157,34 @@ struct SPCInspection: View {
             }
         }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
-        .sheet(item: $editBRR) { entry in
-            BRRInstrumentEditor(instrument: entry, beforePreview: {
-                player.stop(); editedAudio?.stop()
-            }, onSave: save)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Instruments", systemImage: "waveform") { showSamples = true }
+                    .disabled(result == nil)
+                    .accessibilityHint("Open samples from this song and saved SNES instruments")
+            }
+        }
+        .sheet(isPresented: $showSamples) {
+            NavigationStack {
+                if let result {
+                    List {
+                        sampleSection(result)
+                        brrLibrarySection
+                    }
+                    .navigationTitle("SNES instruments")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showSamples = false }
+                        }
+                    }
+                    .sheet(item: $editBRR) { entry in
+                        BRRInstrumentEditor(instrument: entry, beforePreview: {
+                            player.stop(); editedAudio?.stop()
+                        }, onSave: save)
+                    }
+                    .sheet(item: $sampleShare) { StudioShareSheet(url: $0.url) }
+                }
+            }.tint(StudioTheme.accent)
         }
         .sheet(isPresented: $showSoundTools) {
             NavigationStack {
@@ -368,30 +392,42 @@ struct SPCInspection: View {
             if result.samples.isEmpty { Text("No complete samples found") }
             if let sampleSaved { Text(sampleSaved).foregroundStyle(.secondary) }
             ForEach(result.samples) { sample in
-                Menu {
-                    Button("Edit and save instrument") { editBRR = draft(sample) }
-                    Button("Save original instrument") {
-                        let original = draft(sample)
-                        if BRRInstrument.library(savedBRR).contains(where: {
-                            $0.shape == nil && $0.brr == original.brr && $0.loopByteOffset == original.loopByteOffset
-                        }) { sampleSaved = "That original sample is already in your library" }
-                        else {
-                            do { try save(original) } catch { issue = error.localizedDescription }
+                HStack {
+                    Button {
+                        editBRR = draft(sample)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Sample \(sample.id)", systemImage: "waveform")
+                              .foregroundStyle(.primary)
+                            let count = (sample.brr.count / 9) * 16
+                            let loop = sample.loopByteOffset == nil ? "One-shot" : "Looping"
+                            Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityHint("Edit and save this instrument")
+                    .accessibilityIdentifier("brr.source.\(sample.id)")
+                    Menu {
+                        Button("Save original instrument") {
+                            let original = draft(sample)
+                            if BRRInstrument.library(savedBRR).contains(where: {
+                                $0.shape == nil && $0.brr == original.brr && $0.loopByteOffset == original.loopByteOffset
+                            }) { sampleSaved = "That original sample is already in your library" }
+                            else {
+                                do { try save(original) } catch { sampleSaved = error.localizedDescription }
+                            }
                         }
+                        Button("Share raw BRR") {
+                            do { sampleShare = try prepareSample(sample) }
+                            catch { sampleSaved = error.localizedDescription }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
                     }
-                    Button("Share raw BRR") {
-
-                    do { share = try prepareSample(sample) }
-                    catch { issue = error.localizedDescription }
-                    }
-                } label: {
-                    VStack(alignment: .leading) {
-                        Label("Sample \(sample.id)", systemImage: "waveform")
-                        let count = (sample.brr.count / 9) * 16
-                        let loop = sample.loopByteOffset.map { "loop starts at sample \($0 / 9 * 16)" } ?? "one-shot"
-                        Text("\(count) samples · \(loop)").font(.caption).foregroundStyle(.secondary)
-                    }
-                }.accessibilityIdentifier("brr.source.\(sample.id)")
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("More options for sample \(sample.id)")
+                }
             }
         }
     }

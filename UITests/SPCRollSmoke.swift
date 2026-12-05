@@ -37,16 +37,19 @@ final class SPCRollSmoke: XCTestCase {
         let editor = app.buttons["Open SNES arrangement"]
         XCTAssertTrue(editor.waitForExistence(timeout: 40), app.debugDescription)
         editor.tap()
+        let instruments = app.buttons["Instruments"]
+        let instrumentReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            instruments.exists && instruments.isEnabled
+        }, object: instruments)
+        XCTAssertEqual(XCTWaiter.wait(for: [instrumentReady], timeout: 20), .completed, app.debugDescription)
+        instruments.tap()
         let source = app.buttons["brr.source.2"]
-        for _ in 0..<10 {
-            if source.exists && source.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(source.exists && source.isHittable, app.debugDescription)
+        XCTAssertTrue(source.waitForExistence(timeout: 10), app.debugDescription)
+        let sampleList = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        sampleList.name = "Studio - SNES instruments"
+        sampleList.lifetime = .keepAlways
+        add(sampleList)
         source.tap()
-        let edit = app.buttons["Edit and save instrument"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), app.debugDescription)
-        edit.tap()
         let name = app.textFields["brr.name"]
         XCTAssertTrue(name.waitForExistence(timeout: 10), app.debugDescription)
         name.tap()
