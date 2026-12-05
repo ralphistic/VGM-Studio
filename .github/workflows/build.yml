@@ -42,11 +42,21 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$GITHUB_RUN_NUMBER"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = '1.0.0'
           zip -qry VGMStudio-unsigned.ipa Payload
+      - name: Prove a private replacement-library link
+        if: github.ref_name == 'vgm-license-probe'
+        run: |
+          plist=Payload/VGMStudio.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = '1.0.0'
+          link_list="$(find build -name VGMStudio.LinkFileList -path '*/arm64/*' -print -quit)"
+          test -n "$link_list"
+          bash Release/test-private-relink.sh "$link_list" "$PWD/vendor/gme"
       - uses: actions/upload-artifact@v4
+        if: github.ref_name != 'vgm-license-probe'
         with:
           name: VGMStudio-unsigned
           path: VGMStudio-unsigned.ipa
   simulator-smoke:
+    if: github.ref_name != 'vgm-license-probe'
     runs-on: macos-15
     timeout-minutes: 23
     steps:
