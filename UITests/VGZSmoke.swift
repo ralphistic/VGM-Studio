@@ -30,6 +30,45 @@ final class VGZSmoke: XCTestCase {
         capture("Studio - welcome")
     }
 
+    func testDemoPlaysAndReachesSoundToolsWithoutFiles() {
+        let app = XCUIApplication()
+        app.launch()
+        let demo = app.buttons["Try the demo"]
+        XCTAssertTrue(demo.waitForExistence(timeout: 15), app.debugDescription)
+        demo.tap()
+        let play = app.buttons["Play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["After Hours"].exists)
+        play.tap()
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["Pause"].tap()
+        capture("Studio - demo playback")
+        app.buttons["Open arrangement & piano roll"].tap()
+        let all = app.buttons["All"]
+        XCTAssertTrue(all.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["Change sound"].exists)
+        all.tap()
+        XCTAssertTrue(app.buttons["Change sound"].exists)
+        app.buttons["vgm.transposeUp"].tap()
+        XCTAssertTrue(app.buttons["Undo"].isEnabled)
+        capture("Studio - selected demo notes")
+        app.buttons["Undo"].tap()
+        XCTAssertFalse(app.buttons["Undo"].isEnabled)
+    }
+
+    func testNativeFilesPickerCanOpenAndCancel() {
+        let app = XCUIApplication()
+        app.launch()
+        let open = app.buttons["Open music or project"]
+        XCTAssertTrue(open.waitForExistence(timeout: 15), app.debugDescription)
+        open.tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        cancel.tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Selection cancelled"].exists)
+    }
+
     private func capture(_ name: String) {
         let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         image.name = name

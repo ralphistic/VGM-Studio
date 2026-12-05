@@ -7,6 +7,12 @@ enum RollTool: String, CaseIterable { case move = "Move", box = "Box", resize = 
 struct PianoRoll: View {
     @ObservedObject var player: Player
     let score: FMScore
+    private let populatedChannels: Set<Int>
+    init(player: Player, score: FMScore) {
+        self.player = player
+        self.score = score
+        populatedChannels = Set(score.notes.map(\.channel))
+    }
     @State private var selected = Set<Int>()
     @State private var showInstruments = false
     @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
@@ -15,6 +21,7 @@ struct PianoRoll: View {
     @State private var showSoundFont = false
     @State private var showMixer = false
     @State private var showLaneSizing = false
+    @State private var showEmptyTracks = false
     @State private var focus: Int? = nil
     @State private var arrangement = true
     @State private var multi = false
@@ -28,6 +35,18 @@ struct PianoRoll: View {
         guard let focus else { return player.editedNotes }
         return player.editedNotes.filter { $0.channel == focus || (focus == 7 && $0.channel >= 8) }
     }
+    private var displayOrder: [Int] {
+        let subset = player.layout.order.filter { id in
+            let permitted = focus == nil || focus == id || (focus == 7 && id >= 8)
+            return permitted && (showEmptyTracks || populatedChannels.contains(id))
+        }
+        return subset.isEmpty ? player.layout.order : subset
+    }
+
+    private func showTrack(_ id: Int) -> Bool {
+        showEmptyTracks || populatedChannels.contains(id) || (id == 7 && populatedChannels.contains { $0 >= 8 })
+    }
+
     private var canChangeSound: Bool { player.editedNotes.contains { selected.contains($0.id) && (0..<6).contains($0.channel) } }
     private var selectionLabel: String {
         guard selected.count == 1, let id = selected.first,
@@ -64,8 +83,8 @@ struct PianoRoll: View {
             Picker("View",selection:$arrangement){Text("Arrangement").tag(true);Text("Piano roll").tag(false)}.pickerStyle(.segmented)
             ScrollView(.horizontal,showsIndicators:false) {
                 HStack(spacing:6) {
-                    Button("All tracks"){focus=nil;selected=[]}.buttonStyle(.borderedProminent).tint(focus == nil ? .blue:.gray)
-                    ForEach(Array(player.voices.enumerated()),id:\.offset){i,name in
+                    Button("All tracks"){focus=nil;selected=[]}.buttonStyle(.borderedProminent).tint(focus == nil ? StudioTheme.accent:.secondary)
+                    ForEach(Array(player.voices.enumerated()).filter { showTrack($0.offset) },id:\.offset){i,name in
                         Button { focus = focus == i ? nil : i; selected = [] } label: {
                             Text(name).font(.caption.weight(.semibold))
                         }.buttonStyle(.bordered)
@@ -75,13 +94,17 @@ struct PianoRoll: View {
 
                 }
             }
-            Picker("Tool",selection:$tool){ForEach(RollTool.allCases,id:\.self){Text($0.rawValue).tag($0)}}.pickerStyle(.segmented)
             HStack {
-                Button{if let old=undoStack.popLast(){if player.playing{player.toggle()};redoStack.append(player.editedNotes);player.editedNotes=old;selected=[]}} label:{Image(systemName:"arrow.uturn.backward")}.disabled(undoStack.isEmpty)
-                Button{if let next=redoStack.popLast(){if player.playing{player.toggle()};undoStack.append(player.editedNotes);player.editedNotes=next;selected=[]}} label:{Image(systemName:"arrow.uturn.forward")}.disabled(redoStack.isEmpty)
-                Toggle("Multi",isOn:$multi).toggleStyle(.button)
-                Button("All"){selected=Set(visible.map{$0.id})}
-                Button("None"){selected=[]}
+                Button{if let old=undoStack.popLast(){if player.playing{player.toggle()};redoStack.append(player.editedNotes);player.editedNotes=old;selected=[]}} label:{Image(systemName:"arrow.uturn.backward")}.accessibilityLabel("Undo").disabled(undoStack.isEmpty)
+                Button{if let next=redoStack.popLast(){if player.playing{player.toggle()};undoStack.append(player.editedNotes);player.editedNotes=next;selected=[]}} label:{Image(systemName:"arrow.uturn.forward")}.accessibilityLabel("Redo").disabled(redoStack.isEmpty)
+                Menu {
+                    Picker("Gesture", selection: $tool) {
+                        ForEach(RollTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Select multiple notes", isOn: $multi)
+                    if !selected.isEmpty { Button("Clear selection") { selected = [] } }
+                } label: { Label(tool == .move ? "Tools" : tool.rawValue, systemImage: "cursorarrow.rays") }
+                Button("All"){selected=Set(visible.map{$0.id})}.accessibilityHint("Select all visible notes")
                 Spacer()
                 Text(selectionLabel).font(.caption.monospacedDigit()).accessibilityIdentifier("vgm.selection")
             }.buttonStyle(.bordered).font(.caption)
@@ -99,7 +122,7 @@ struct PianoRoll: View {
                     Button("Reset"){player.layout.height=1;player.layout.laneHeights=[:]}.font(.caption)
                 }
             }
-            RollSurface(heightTrack:heightTrack,chooseHeightTrack:{heightTrack=$0},seeking:player.seeking,order:player.layout.order,laneHeight:player.layout.height,laneHeights:player.layout.laneHeights,reorder:{from,to in player.layout.order=RollMath.reorder(player.layout.order,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
+            RollSurface(heightTrack:heightTrack,chooseHeightTrack:{heightTrack=$0},seeking:player.seeking,order:displayOrder,laneHeight:player.layout.height,laneHeights:player.layout.laneHeights,reorder:{from,to in player.layout.order=RollMath.reorder(player.layout.order,from:from,to:to)},notes:visible,selected:selected,arrangement:arrangement,seconds:seconds,position:player.position,playing:player.playing,follow:follow,fit:fit,tool:tool,multi:multi,muted:player.muted,soloed:player.soloed,select:{selected=$0},seek:{player.seek($0)},edit:{dt,dp,len in change(dt:dt,dp:dp,resize:len)},mute:{player.mute($0)},solo:{player.solo($0)})
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
                 .clipped()
@@ -150,6 +173,7 @@ struct PianoRoll: View {
                     Button("Restore original playback") { player.restoreOriginal() }
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
                     Button("Export original WAV") { Task { share = await player.shareOriginal() } }
+                    Toggle("Show empty tracks", isOn: $showEmptyTracks)
                     Button(showLaneSizing ? "Hide track height" : "Track height") { showLaneSizing.toggle() }
                     Button("Open mixer") { showMixer = true }
                 }.disabled(player.busy)
@@ -160,7 +184,7 @@ struct PianoRoll: View {
             if player.busy {ProgressView(player.importStatus).font(.caption)}
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
             Text(tool == .box ? "Drag a box around the notes you want." : tool == .pan ? "Drag to move around the timeline." : "Pinch to zoom. Drag a note to move it.").font(.caption2).foregroundStyle(.secondary)
-        }.padding(10).navigationTitle("Arrangement").navigationBarTitleDisplayMode(.inline)
+        }.padding(10).tint(StudioTheme.accent).navigationTitle("Arrangement").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showMixer = true } label: { Image(systemName: "slider.horizontal.3") }
@@ -239,7 +263,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     required init?(coder:NSCoder){fatalError("init(coder:) unsupported")}
     func update(_ m:RollSurface) {
         let previousModel=model,oldOffset=ox
-        let reset=lastFit != m.fit || lastMode != m.arrangement
+        let reset=lastFit != m.fit || lastMode != m.arrangement || previousModel?.order.count != m.order.count
         model=m;lastFit=m.fit;lastMode=m.arrangement
         if reset || previousModel?.notes != m.notes {
             for i in m.order where RollMath.pitched(i) {

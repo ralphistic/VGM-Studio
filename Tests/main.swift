@@ -803,3 +803,23 @@ require(quickOpened.score != nil && quickOpened.source == dualSource, "Metadata-
 let quickSNES = try StudioImport.open(soundSPC, fileExtension: "spc", title: "Quick open")
 require(quickSNES.profile != nil && quickSNES.source == soundSPC, "Metadata-only SNES open lost the original profile")
 print("PASS: VGM/VGZ and SPC metadata can open without rendering a preview WAV")
+
+let welcomeDemo = try StudioDemo.make()
+let demoTrack = try StudioImport.open(welcomeDemo, fileExtension: "vgm", title: StudioDemo.title)
+require(demoTrack.title == "After Hours" && Set(demoTrack.score?.notes.map(\.channel) ?? []) == Set([0,1,2]),
+        "The built-in example must be a real three-track arrangement")
+let audibleDemo = try audio(welcomeDemo)
+require(rms(audibleDemo, 1000, 10_000) > 100 && rms(audibleDemo, 44_100, 50_000) > 100,
+        "The built-in soundtrack is silent")
+print("PASS: built-in demo is editable and renders audible three-voice Genesis music")
+let profileStart = DispatchTime.now().uptimeNanoseconds
+let measuredProfile = try StudioImport.open(taggedSPC, fileExtension: "spc", title: "82-second test")
+let profileMS = Double(DispatchTime.now().uptimeNanoseconds - profileStart) / 1_000_000
+let oldPreviewURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+let previewStart = DispatchTime.now().uptimeNanoseconds
+let measuredPreview = try StudioImport.original(measuredProfile, to: oldPreviewURL)
+let previewMS = Double(DispatchTime.now().uptimeNanoseconds - previewStart) / 1_000_000
+try FileManager.default.removeItem(at: oldPreviewURL)
+require(measuredPreview.seconds == measuredProfile.profile?.seconds, "Timing comparison used different sources")
+print(String(format: "BENCH: 82-second synthetic SPC, host metadata %.2f ms; former eager WAV stage %.2f ms",
+             profileMS, previewMS))

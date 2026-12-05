@@ -54,6 +54,14 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     private var sourceData: Data?
     private var live: LiveAudio?
     private var liveNotes: [FMNote]?
+    private var editedAudioCache: EditedAudioCache?
+    private struct EditedAudioCache {
+        let notes: [FMNote]
+        let brr: [StudioBRRAssignment]
+        let soundFont: SoundFontArrangement
+        let mask: Int32
+        let file: URL
+    }
     @Published var muted: Set<Int> = []
     @Published var soloed: Set<Int> = []
     var hasLive: Bool { live != nil }
@@ -126,6 +134,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             }
             if let output { try? FileManager.default.removeItem(at: output) }
             live?.pause()
+            discardEditedAudioCache()
             sourceData = source
             spcProfile = profile
             spcAnalysisCache = nil
@@ -153,6 +162,25 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             importStatus = restored == nil ? "Loaded" : "Project restored"
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
+    func loadDemo() async {
+        guard !busy else { return }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent(StudioDemo.title + ".vgm")
+            try StudioDemo.make().write(to: url)
+            await load(url)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func discardEditedAudioCache() {
+        if let file = editedAudioCache?.file {
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        editedAudioCache = nil
+    }
+
     private func renderOriginal(_ opened: StudioImport.Opened) async throws -> RenderResult {
         try await Task.detached(priority: .userInitiated) {
             let out = FileManager.default.temporaryDirectory
@@ -344,19 +372,29 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func playArrangement(from time:Double? = nil) async {
         guard !busy, let sourceData else { return }
         let target=time ?? position
-        let groups = activeBRRGroups
-        if !groups.isEmpty || !activeSoundFont.groups.isEmpty {
+        let groups = activeBRRGroups, sf = activeSoundFont
+        if !groups.isEmpty || !sf.groups.isEmpty {
             live?.pause(); audio?.pause()
-            busy=true; error=nil; importStatus="Preparing instrument swap…"
-            defer { busy=false }
+            busy = true; error = nil; importStatus = "Preparing instrument swap…"
+            defer { busy = false }
             do {
-                let rendered=try await exportBRRReplacement(groups: groups, includeSoundFontOnly: true)
-                let next=try AVAudioPlayer(contentsOf: rendered.url)
-                next.currentTime=min(next.duration,max(0,target))
+                let renderedURL: URL
+                if let cache = editedAudioCache, cache.notes == editedNotes, cache.brr == groups,
+                   cache.soundFont == sf, cache.mask == muteMask, FileManager.default.fileExists(atPath: cache.file.path) {
+                    renderedURL = cache.file
+                } else {
+                    let notes = editedNotes, mask = muteMask
+                    let rendered = try await exportBRRReplacement(groups: groups, includeSoundFontOnly: true)
+                    discardEditedAudioCache()
+                    renderedURL = rendered.url
+                    editedAudioCache = EditedAudioCache(notes: notes, brr: groups, soundFont: sf, mask: mask, file: renderedURL)
+                }
+                let next = try AVAudioPlayer(contentsOf: renderedURL)
+                next.currentTime = min(next.duration, max(0,target))
                 guard next.prepareToPlay(), next.play() else { throw PlaybackError(message: "Unable to play the instrument swap") }
-                invalidateSeek();live=nil;liveNotes=nil
-                audio=next;duration=next.duration;editedPreview=true;sync()
-            } catch {self.error=error.localizedDescription;sync()}
+                invalidateSeek(); live = nil; liveNotes = nil
+                audio = next; duration = next.duration; editedPreview = true; sync()
+            } catch { self.error = error.localizedDescription; sync() }
             return
         }
         if let live, liveNotes == editedNotes {
@@ -515,6 +553,7 @@ struct StudioView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(Color(uiColor: .systemGroupedBackground))
+            .tint(StudioTheme.accent)
             .navigationTitle("VGM Studio")
             .toolbar {
                 if player.hasTrack {
@@ -575,6 +614,10 @@ struct StudioView: View {
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
             }
             .buttonStyle(.borderedProminent).tint(StudioTheme.accent).disabled(player.busy)
+            Button { Task { await player.loadDemo() } } label: {
+                Label("Try the demo", systemImage: "music.note")
+                    .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 4)
+            }.buttonStyle(.bordered).disabled(player.busy)
             Text("Genesis VGM / VGZ  ·  SNES SPC").font(.caption).foregroundStyle(.secondary)
         }
         .studioCard()

@@ -138,7 +138,9 @@ struct SPCInspection: View {
             }
             if let issue { Text(issue).foregroundStyle(.red) }
         }
-        .navigationTitle("SNES voices")
+        .navigationTitle("SNES arrangement")
+        .navigationBarTitleDisplayMode(.inline)
+        .tint(StudioTheme.accent)
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .sheet(item: $editBRR) { entry in
             BRRInstrumentEditor(instrument: entry, beforePreview: {
@@ -159,10 +161,8 @@ struct SPCInspection: View {
     }
 
     private func traceSection(_ result: SPCAnalysis) -> some View {
-        Section("DSP trace") {
-            Text("\(result.notes.count) key-on events across \(String(format: "%.1f", result.seconds)) seconds")
-            if result.truncated { Text("Event limit reached; some events are not shown.") }
-            Text("Tap a note to select it. Drag left or right to move it in time, or up or down to snap by semitone.").font(.caption).foregroundStyle(.secondary)
+        Section("Tracks & notes") {
+            if result.truncated { Text("This track has more notes than can be shown.").font(.caption).foregroundStyle(.secondary) }
             Picker("Voice", selection: $selectedVoice) {
                 ForEach(0..<8) { index in Text("Voice \(index + 1)").tag(index) }
             }
@@ -181,7 +181,10 @@ struct SPCInspection: View {
             let notes = result.notes.filter { $0.voice == selectedVoice }
             if notes.isEmpty { Text("No new key-ons on this voice") }
             else { voiceRoll(notes, seconds: result.seconds) }
-            Text("Pitch rows are relative to the SNES sample’s native rate.").font(.caption).foregroundStyle(.secondary)
+            if selected == nil {
+                Text("Tap a note. Drag up or down to change pitch, or sideways to move it.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if let selected, selected.voice == selectedVoice {
                 if let rate = selected.pitch.first?.rate, rate > 0 {
                     Button(pitchFocus == nil ? "Focus pitch rows" : "Show all pitches") {
