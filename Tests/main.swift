@@ -823,3 +823,28 @@ try FileManager.default.removeItem(at: oldPreviewURL)
 require(measuredPreview.seconds == measuredProfile.profile?.seconds, "Timing comparison used different sources")
 print(String(format: "BENCH: 82-second synthetic SPC, host metadata %.2f ms; former eager WAV stage %.2f ms",
              profileMS, previewMS))
+
+do {
+    let dense = (0..<40_000).reversed().map { i in
+        FMNote(id: i, channel: i % 6, start: i * 1_000, end: i * 1_000 + 600,
+               pitch: 60, patch: [])
+    } + [FMNote(id: 40_000, channel: 0, start: 1, end: 44_100 * 600, pitch: 60, patch: [])]
+    let indexed = RollViewport(dense)
+    func flat(_ start: Double, _ end: Double) -> [Int] {
+        dense.indices.filter { i in
+            Double(dense[i].start) / 44_100 <= end && Double(dense[i].end) / 44_100 >= start
+        }
+    }
+    for (start,end) in [(0.0,1.0),(299.0,301.0),(599.0,601.0),(900.125,900.375),(1000.0,1001.0),(-1.0,1001.0)] {
+        require(indexed.indices(from: start, through: end) == flat(start,end),
+                "Canvas viewport must match exact selections including held notes and z-order")
+    }
+    let start = DispatchTime.now().uptimeNanoseconds
+    let visibleCount = (0..<240).reduce(into: 0) { count, i in
+        let t = 100 + Double(i) * 0.239
+        count += indexed.indices(from: t, through: t+0.45).count
+    }
+    let ms = Double(DispatchTime.now().uptimeNanoseconds-start)/1e6
+    require(visibleCount > 0, "Viewport benchmark must traverse notes")
+    print("BENCH: 40,001 notes, 240 narrow canvas queries, \(visibleCount) matches, \(ms) ms")
+}

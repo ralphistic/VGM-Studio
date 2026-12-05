@@ -56,6 +56,13 @@ final class VGZSmoke: XCTestCase {
         capture("Studio - selected demo notes")
         app.buttons["Undo"].tap()
         XCTAssertFalse(app.buttons["Undo"].isEnabled)
+        app.buttons["Tools"].tap()
+        app.buttons["Browse notes"].tap()
+        let row = app.buttons.matching(identifier: "studio.note.row").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        capture("Studio - accessible notes")
+        row.tap()
+        XCTAssertTrue(app.buttons["Change sound"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
     func testNativeFilesPickerCanOpenAndCancel() {

@@ -16,6 +16,7 @@ struct SPCInspection: View {
     @State private var timelineStart = 0.0
     @State private var share: StudioShare?
     @State private var selected: SPCVoiceNote?
+    @State private var browseNotes = false
     @State private var dragPreview: SPCRollGrid.Edit?
     @State private var pitchFocus: Int?
     private var timing: [Int:SPCTimingEdit] { player.spcTiming }
@@ -143,6 +144,18 @@ struct SPCInspection: View {
         .navigationTitle("SNES arrangement")
         .navigationBarTitleDisplayMode(.inline)
         .tint(StudioTheme.accent)
+        .sheet(isPresented: $browseNotes) {
+            if let result {
+                let track = result.notes.filter { $0.voice == selectedVoice }
+                StudioNoteBrowser(count: track.count, rowAt: { index in
+                    let note = track[index]
+                    let time = Double(noteSpan(note, frames: Int(result.seconds * 32_000)).lowerBound) / 32_000
+                    let shift = shifts[note.id] ?? 0
+                    return StudioNoteBrowser.Row(id: note.id, title: String(format: "Note at %.2f seconds", time),
+                                                detail: String(format: "Sample %d · Pitch %+d st", note.source, shift))
+                }) { id in selected = track.first { $0.id == id } }
+            }
+        }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .sheet(item: $editBRR) { entry in
             BRRInstrumentEditor(instrument: entry, beforePreview: {
@@ -200,7 +213,10 @@ struct SPCInspection: View {
             }
             let notes = result.notes.filter { $0.voice == selectedVoice }
             if notes.isEmpty { Text("No notes start on this track") }
-            else { voiceRoll(notes, seconds: result.seconds) }
+            else {
+                voiceRoll(notes, seconds: result.seconds)
+                Button("Browse notes", systemImage: "list.bullet") { browseNotes = true }
+            }
             if selected == nil {
                 Text("Tap a note. Drag up or down to change pitch, or sideways to move it.")
                     .font(.footnote).foregroundStyle(.secondary)

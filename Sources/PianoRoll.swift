@@ -18,6 +18,7 @@ struct PianoRoll: View {
     @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
     @State private var share: StudioShare?
     @State private var savedHere = false
+    @State private var noteRows: [FMNote]?
     @State private var showBRR = false
     @State private var showSoundFont = false
     @State private var showMixer = false
@@ -53,9 +54,21 @@ struct PianoRoll: View {
         guard selected.count == 1, let id = selected.first,
               let note = player.editedNotes.first(where: { $0.id == id }),
               RollMath.pitched(note.channel) else { return "\(selected.count)" }
+        return pitchLabel(note)
+    }
+    private func pitchLabel(_ note: FMNote) -> String {
+        guard RollMath.pitched(note.channel) else { return "Percussion" }
         let midi = min(127,max(0,Int(note.pitch.rounded()) + note.shift))
         let names = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"]
         return names[midi % 12] + String(midi / 12 - 1)
+    }
+    private func browseNotes() {
+        noteRows = visible.sorted { $0.start + $0.offset < $1.start + $1.offset }
+    }
+    private func browseRow(_ note: FMNote) -> StudioNoteBrowser.Row {
+        let track = note.channel < 6 ? "FM \(note.channel + 1)" : note.channel == 6 ? "PCM" : "PSG \(note.channel - 7)"
+        let time = String(format: "%.2f seconds", Double(note.start + note.offset) / 44_100)
+        return StudioNoteBrowser.Row(id: note.id, title: pitchLabel(note), detail: track + " · " + time)
     }
     private var seconds: Double { max(1,max(Double(score.duration)/44100,player.duration)) }
     private func record(_ old:[FMNote]) {
@@ -100,6 +113,7 @@ struct PianoRoll: View {
                 Button{if let old=undoStack.popLast(){if player.playing{player.toggle()};redoStack.append(player.editedNotes);player.editedNotes=old;selected=[]}} label:{Image(systemName:"arrow.uturn.backward")}.accessibilityLabel("Undo").disabled(undoStack.isEmpty)
                 Button{if let next=redoStack.popLast(){if player.playing{player.toggle()};undoStack.append(player.editedNotes);player.editedNotes=next;selected=[]}} label:{Image(systemName:"arrow.uturn.forward")}.accessibilityLabel("Redo").disabled(redoStack.isEmpty)
                 Menu {
+                    Button("Browse notes", systemImage: "list.bullet") { browseNotes() }
                     Picker("Gesture", selection: $tool) {
                         ForEach(RollTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
@@ -128,6 +142,8 @@ struct PianoRoll: View {
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
                 .clipped()
+                .accessibilityLabel("Piano roll")
+                .accessibilityAction(named: Text("Browse notes")) { browseNotes() }
             HStack {
                 if selected.isEmpty {
                     Text("Tap a note to edit its pitch or sound.")
@@ -201,6 +217,10 @@ struct PianoRoll: View {
         .alert("Project saved", isPresented: $savedHere) {
             Button("OK", role: .cancel) {}
         } message: { Text("Open it anytime from Projects.") }
+        .sheet(isPresented: Binding(get: { noteRows != nil }, set: { if !$0 { noteRows = nil } })) {
+            let loaded = noteRows ?? []
+            StudioNoteBrowser(count: loaded.count, rowAt: { browseRow(loaded[$0]) }) { selected = [$0] }
+        }
         .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .sheet(isPresented: $showSoundFont) { SoundFontSwapView(player: player, ids: selected) }
@@ -249,6 +269,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
     private func laneY(_ id:Int)->CGFloat {top-oy+(model?.order.prefix(while:{$0 != id}).reduce(CGFloat(0)){$0+laneSize($1)} ?? 0)}
     private func laneAt(_ y:CGFloat)->Int? {model?.order.first{y>=laneY($0) && y<laneY($0)+laneSize($0)}}
     private var pitchRanges:[Int:ClosedRange<Int>]=[:]
+    private var viewportNotes = RollViewport([])
     private var dragStep:CGFloat?
     private func dragEdit(from start:CGPoint,to end:CGPoint)->(dt:Int,dp:Int,resize:Int) {
         let samples=Int((Double((end.x-start.x)/sx)*44100).rounded())
@@ -275,7 +296,9 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         let previousModel=model,oldOffset=ox
         let reset=lastFit != m.fit || lastMode != m.arrangement || previousModel?.order.count != m.order.count
         model=m;lastFit=m.fit;lastMode=m.arrangement
-        if reset || previousModel?.notes != m.notes {
+        let notesChanged = previousModel?.notes != m.notes
+        if notesChanged { viewportNotes = RollViewport(m.notes) }
+        if reset || notesChanged {
             for i in m.order where RollMath.pitched(i) {
                 let pitches=m.notes.filter{$0.channel==i}.map{Int($0.pitch.rounded())+$0.shift}
                 let range=RollMath.pitchRange(pitches)
@@ -292,7 +315,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         }
         updatePlayhead()
         if reset || previousModel == nil || reorderFrom != nil {setNeedsDisplay()}
-        else if let old=previousModel, old.notes != m.notes || old.selected != m.selected || old.order != m.order || old.laneHeight != m.laneHeight || old.laneHeights != m.laneHeights || old.heightTrack != m.heightTrack || old.muted != m.muted || old.soloed != m.soloed || oldOffset != ox {setNeedsDisplay()}
+        else if let old=previousModel, notesChanged || old.selected != m.selected || old.order != m.order || old.laneHeight != m.laneHeight || old.laneHeights != m.laneHeights || old.heightTrack != m.heightTrack || old.muted != m.muted || old.soloed != m.soloed || oldOffset != ox {setNeedsDisplay()}
     }
     private func updatePlayhead(){
         guard let m=model else{return}
@@ -336,10 +359,17 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         }
         return CGRect(x:x,y:top+(127-pitch)*sy-oy,width:w,height:max(2,sy-1))
     }
+    private func notesInView(from minimum: CGFloat, through maximum: CGFloat, padding: CGFloat) -> [FMNote] {
+        guard let m = model else { return [] }
+        let start = Double((minimum - padding - left + ox) / sx)
+        let end = Double((maximum + padding - left + ox) / sx)
+        return viewportNotes.indices(from: start, through: end).map { m.notes[$0] }
+    }
     private func hit(_ p:CGPoint)->FMNote? {
-        guard let m=model,p.x>=left,p.y>=top else{return nil}
-        guard let id=RollMath.hit(p,rects:m.notes.map{($0.id,rect($0))}) else{return nil}
-        return m.notes.first{$0.id==id}
+        guard model != nil,p.x>=left,p.y>=top else{return nil}
+        let near = notesInView(from: p.x, through: p.x, padding: 8)
+        guard let id=RollMath.hit(p,rects:near.map{($0.id,rect($0))}) else{return nil}
+        return near.first{$0.id==id}
     }
     private func drawText(_ text:String,_ p:CGPoint,_ color:UIColor = .secondaryLabel,_ size:CGFloat=10) {
         (text as NSString).draw(at:p,withAttributes:[.font:UIFont.monospacedSystemFont(ofSize:size,weight:.regular),.foregroundColor:color])
@@ -371,7 +401,9 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let step:Double=sx<4 ? 15:sx<12 ? 5:sx<40 ? 2:sx<150 ? 1:0.25
         ctx.setStrokeColor(UIColor.separator.cgColor);ctx.setLineWidth(0.5)
-        for t in stride(from:0.0,through:m.seconds,by:step) {
+        let firstTick = floor(timeAt(left) / step) * step
+        let lastTick = max(firstTick, timeAt(bounds.width))
+        for t in stride(from:firstTick,through:lastTick,by:step) {
             let x=left+CGFloat(t)*sx-ox
             if x>=left && x<bounds.width {ctx.move(to:CGPoint(x:x,y:top));ctx.addLine(to:CGPoint(x:x,y:bounds.height))}
         }
@@ -380,7 +412,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
         if let a=dragOrigin,let b=dragEnd,panMode == .move || panMode == .resize {
             let edit=dragEdit(from:a,to:b)
             previewNotes=RollMath.transform(m.notes,ids:dragIDs,dt:edit.dt,dp:edit.dp,resize:edit.resize)
-        } else {previewNotes=m.notes}
+        } else {previewNotes = notesInView(from: left, through: bounds.width, padding: 2)}
         for n in previewNotes {
             let r=self.rect(n)
             if m.arrangement && reorderFrom==n.channel {continue}
@@ -398,7 +430,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
 
         ctx.restoreGState()
         UIColor.systemBackground.setFill();ctx.fill(CGRect(x:0,y:0,width:left,height:bounds.height));ctx.fill(CGRect(x:0,y:0,width:bounds.width,height:top))
-        for t in stride(from:0.0,through:m.seconds,by:step) {
+        for t in stride(from:firstTick,through:lastTick,by:step) {
             let x=left+CGFloat(t)*sx-ox
             if x>=left && x<bounds.width {drawText(String(format:step<1 ? "%.2f":"%.0f",t),CGPoint(x:x+2,y:5))}
         }
@@ -482,7 +514,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             if let from=reorderFrom,let to=reorderTo {m.reorder(from,to);reorderFrom=nil;reorderTo=nil;liftedY=nil;dragOrigin=nil;dragEnd=nil;setNeedsDisplay();return}
             if !scrubbing,let a=dragOrigin {
                 if panMode == .box {
-                    let ids=RollMath.box(a,p,rects:m.notes.map{($0.id,rect($0))})
+                    let ids=RollMath.box(a,p,rects:notesInView(from:min(a.x,p.x),through:max(a.x,p.x),padding:2).map{($0.id,rect($0))})
                     m.select(m.multi ? m.selected.union(ids):ids)
                 } else if panMode == .move || panMode == .resize {
                     let edit=dragEdit(from:a,to:p)
