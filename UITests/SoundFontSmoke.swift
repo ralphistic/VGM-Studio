@@ -29,7 +29,7 @@ final class SoundFontSmoke: XCTestCase {
         let all = app.buttons["All"]
         XCTAssertTrue(all.waitForExistence(timeout: 10), app.debugDescription)
         all.tap()
-        app.buttons["More"].tap()
+        app.buttons["Change sound"].tap()
         app.buttons["Assign SoundFont preset"].tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 10), app.debugDescription)
         saved.tap()

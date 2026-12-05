@@ -44,7 +44,9 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var editorMessage: String?
     @Published var importStatus = "Ready"
     @Published var editedPreview = false
-    private var projectTitle = ""
+    private(set) var projectTitle = ""
+    var hasTrack: Bool { sourceData != nil }
+    private var spcAnalysisCache: SPCAnalysis?
     private var originalDuration = 0.0
     private(set) var spcProfile: SPCPlaybackProfile?
 
@@ -74,7 +76,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         audio?.pause()
         playing = false
         do {
-            let imported = try await Task.detached(priority: .userInitiated) { () -> StudioImport in
+            let imported = try await Task.detached(priority: .userInitiated) { () -> StudioImport.Opened in
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let suffix = url.pathExtension
@@ -98,54 +100,92 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 let size = try local.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 guard size <= fileLimit else { throw PlaybackError(message: tooLarge) }
                 let data = try Data(contentsOf: local, options: .mappedIfSafe)
-                let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-                return try StudioImport.prepare(data, fileExtension: suffix, title: url.deletingPathExtension().lastPathComponent, to: out)
+                return try StudioImport.open(data, fileExtension: suffix, title: url.deletingPathExtension().lastPathComponent)
             }.value
-            let result = imported.render, parsed = imported.score, source = imported.source
+            let parsed = imported.score, source = imported.source
             let restored = imported.project, profile = imported.profile
-            do {
-                let next = try AVAudioPlayer(contentsOf: result.url)
-                try AVAudioSession.sharedInstance().setCategory(.playback)
-                try AVAudioSession.sharedInstance().setActive(true)
-                guard next.prepareToPlay() else { throw PlaybackError(message: "Audio preparation failed") }
-                if let output { try? FileManager.default.removeItem(at: output) }
-                live?.pause(); live=nil; liveNotes=nil
-                sourceData=source
-                spcProfile=profile
-                muted=Set(restored?.muted ?? []);soloed=Set(restored?.soloed ?? [])
-                layout=restored?.layout ?? StudioLayout()
-                spcShifts=restored?.spcPitch ?? [:]
-                spcTiming=restored?.spcTiming ?? [:]
-                brrGroups=restored?.resolvedBRR ?? []; fmGroups=restored?.resolvedFM ?? []
-                soundFont=restored?.soundFont ?? SoundFontArrangement()
-                score = parsed
-                editedNotes = restored?.notes ?? parsed?.notes ?? []
-                projectTitle = imported.title
-                revision += 1
-                editorMessage = imported.editorError
-                editedPreview = false
-                audio = next
-                output = result.url
-                voices = result.voices
-                filename = url.lastPathComponent
-                duration = next.duration
-                originalDuration = profile?.seconds ?? parsed.map { max(1.0 / 44100, Double($0.duration) / 44100) } ?? next.duration
-                do { live = try LiveAudio(data:source,seconds:originalDuration,spc:profile); live?.setMask(muteMask); liveNotes=parsed?.notes; duration=originalDuration }
-                catch { self.error = "Live audio unavailable; original preview retained: " + error.localizedDescription }
-                position = 0
-                importStatus = restored == nil ? "Loaded" : "Project restored"
-            } catch {
-                try? FileManager.default.removeItem(at: result.url)
-                throw error
+            let fullLength = profile?.seconds ?? parsed.map { max(1.0 / 44_100, Double($0.duration) / 44_100) }
+            try AVAudioSession.sharedInstance().setCategory(.playback)
+            try AVAudioSession.sharedInstance().setActive(true)
+            var nextLive: LiveAudio?
+            if let fullLength { nextLive = try? LiveAudio(data: source, seconds: fullLength, spc: profile) }
+            var fallback: AVAudioPlayer?
+            var preview: RenderResult?
+            if nextLive == nil {
+                preview = try await renderOriginal(imported)
+                if let preview {
+                    do {
+                        let audio = try AVAudioPlayer(contentsOf: preview.url)
+                        guard audio.prepareToPlay() else { throw PlaybackError(message: "Audio preparation failed") }
+                        fallback = audio
+                    } catch {
+                        try? FileManager.default.removeItem(at: preview.url)
+                        throw error
+                    }
+                }
             }
+            if let output { try? FileManager.default.removeItem(at: output) }
+            live?.pause()
+            sourceData = source
+            spcProfile = profile
+            spcAnalysisCache = nil
+            muted = Set(restored?.muted ?? []); soloed = Set(restored?.soloed ?? [])
+            layout = restored?.layout ?? StudioLayout()
+            spcShifts = restored?.spcPitch ?? [:]; spcTiming = restored?.spcTiming ?? [:]
+            brrGroups = restored?.resolvedBRR ?? []; fmGroups = restored?.resolvedFM ?? []
+            soundFont = restored?.soundFont ?? SoundFontArrangement()
+            score = parsed
+            editedNotes = restored?.notes ?? parsed?.notes ?? []
+            projectTitle = imported.title
+            revision += 1
+            editorMessage = imported.editorError
+            editedPreview = false
+            audio = fallback
+            output = preview?.url
+            voices = nextLive?.voices ?? preview?.voices ?? []
+            filename = url.lastPathComponent
+            originalDuration = fullLength ?? fallback?.duration ?? 0
+            duration = nextLive == nil ? (fallback?.duration ?? 0) : originalDuration
+            live = nextLive
+            liveNotes = nextLive == nil ? nil : parsed?.notes
+            live?.setMask(muteMask)
+            position = 0
+            importStatus = restored == nil ? "Loaded" : "Project restored"
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
+    private func renderOriginal(_ opened: StudioImport.Opened) async throws -> RenderResult {
+        try await Task.detached(priority: .userInitiated) {
+            let out = FileManager.default.temporaryDirectory
+                .appendingPathComponent("VGM Studio - Original - " + String(UUID().uuidString.prefix(8)) + ".wav")
+            return try StudioImport.original(opened, to: out)
+        }.value
+    }
+
+    func shareOriginal() async -> StudioShare? {
+        guard !busy, let sourceData else { return nil }
+        let opened = StudioImport.Opened(score: score, editorError: nil, source: sourceData, project: nil,
+                                         title: projectTitle, profile: spcProfile)
+        if let output { return StudioShare(url: output) }
+        busy = true; error = nil; importStatus = "Exporting original audio…"
+        defer { busy = false }
+        do {
+            let render = try await renderOriginal(opened)
+            output = render.url
+            importStatus = "Ready"
+            return StudioShare(url: render.url)
+        } catch { self.error = error.localizedDescription; return nil }
+    }
+
     var hasSPC: Bool { spcProfile != nil }
     func inspectSPC() async throws -> SPCAnalysis {
         guard let sourceData, let spcProfile else { throw PlaybackError(message: "Open an SPC file first") }
-        return try await Task.detached(priority: .userInitiated) {
+        if let spcAnalysisCache { return spcAnalysisCache }
+        let startedRevision = revision
+        let analysis = try await Task.detached(priority: .userInitiated) {
             try SPCAnalysis.analyze(sourceData, seconds: spcProfile.seconds)
         }.value
+        if revision == startedRevision { spcAnalysisCache = analysis }
+        return analysis
     }
     func saveSPCProject() async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
@@ -406,10 +446,13 @@ struct StudioShareSheet: UIViewControllerRepresentable {
 struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
-    @State private var pickerStatus = "Choose a music file"
+    @State private var pickerStatus: String?
     @State private var pickerURL: URL?
     @State private var forwardedURL: URL?
     @State private var confirmForwarded = false
+    @State private var showMixer = false
+    @State private var share: StudioShare?
+    @State private var scrub: Double?
 
     private func requestOpen(_ url: URL) {
         if player.hasArrangementEdits {
@@ -420,7 +463,7 @@ struct StudioView: View {
 
     private func openMusic(_ url: URL) {
         guard !player.busy else { pickerStatus = "Wait for the current file to finish loading, then open this file again."; return }
-        pickerStatus = "Selected: " + url.lastPathComponent
+        pickerStatus = nil
         Task { await player.load(url) }
     }
 
@@ -440,47 +483,47 @@ struct StudioView: View {
     }
     #endif
     private let timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+
     var body: some View {
         NavigationStack {
-            List {
-                Section("Source") {
-                    Button { importing = true } label: { Label("Open music or project", systemImage: "folder") }.disabled(player.busy)
-                    Text(player.filename).font(.subheadline)
-                    Text(player.busy ? player.importStatus : pickerStatus).font(.caption).foregroundStyle(.secondary)
-                    if player.busy { ProgressView(player.importStatus) }
-                    if let error = player.error { Text(error).foregroundStyle(.red) }
-                }
-                Section(player.editedPreview ? "Edited arrangement playback" : (player.hasSPC || (player.score != nil && player.hasLive)) ? "Original playback" : "Original playback · up to 60 seconds") {
-                    HStack {
-                        Button { player.toggle() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
-                        Spacer()
-                        Button { player.stop() } label: { Label("Stop", systemImage: "stop.fill") }
-                    }.buttonStyle(.borderless).disabled(player.output == nil || player.busy)
-                    if player.duration > 0 {
-                        Slider(value: Binding(get: { player.position }, set: { player.seek($0) }), in: 0...player.duration).disabled(player.busy)
-                        Text(String(format: "%.1f / %.1f s", player.position, player.duration)).font(.caption).monospacedDigit()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if player.hasTrack {
+                        transport
+                        workspaceActions
+                    } else {
+                        welcome
                     }
-                    if player.spcProfile?.isCapped == true {
-                        Text("This SPC exceeds the five-minute limit.").font(.caption).foregroundStyle(.secondary)
+                    NavigationLink {
+                        SoundFontLibraryView(beforePlay: { player.stop() })
+                    } label: {
+                        StudioActionRow(symbol: "pianokeys", title: "SoundFont library",
+                                        detail: "Import, audition and organise your sounds")
                     }
-                    if let url = player.output { ShareLink(item: url) { Label("Export original WAV", systemImage: "square.and.arrow.up") }.disabled(player.busy) }
+                    .buttonStyle(.plain).accessibilityLabel("SoundFont library").disabled(player.busy)
+                    if player.busy {
+                        ProgressView(player.importStatus)
+                            .font(.footnote).padding(.horizontal, 4)
+                    }
+                    if let error = player.error ?? pickerStatus {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .font(.footnote).foregroundStyle(.red).padding(.horizontal, 4)
+                    }
                 }
-                Section("Note editor") {
-                    if let score = player.score {
-                        NavigationLink("Open arrangement & piano roll") { PianoRoll(player: player, score: score).id(player.revision) }.disabled(player.busy)
-                    } else if player.hasSPC {
-                        NavigationLink("Open SNES arrangement") { SPCInspection(player: player).id(player.revision) }.disabled(player.busy)
-                    } else if let message = player.editorMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
-                    if player.editedPreview { Button("Restore original playback") { player.restoreOriginal() }.disabled(player.busy) }
+                .frame(maxWidth: 620)
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("VGM Studio")
+            .toolbar {
+                if player.hasTrack {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { importing = true } label: { Image(systemName:"folder") }
+                            .accessibilityLabel("Open music or project").disabled(player.busy)
+                    }
                 }
-                Section("Instruments") {
-                    NavigationLink("SoundFont library") { SoundFontLibraryView(beforePlay: { player.stop() }) }
-                        .disabled(player.busy)
-                }
-                Section("Emulator channels") {
-                    ForEach(Array(player.voices.enumerated()), id: \.offset) { index, name in HStack { Text(name); Spacer(); Button("M") { player.mute(index) }.tint(player.muted.contains(index) ? .orange : .secondary); Button("S") { player.solo(index) }.tint(player.soloed.contains(index) ? .yellow : .secondary) }.buttonStyle(.bordered).disabled(!player.hasLive) }
-                }
-            }.navigationTitle("VGM Studio")
+            }
         }.sheet(isPresented: $importing, onDismiss: {
             if let url = pickerURL {
                 pickerURL = nil
@@ -490,11 +533,15 @@ struct StudioView: View {
             MusicDocumentPicker { result in
                 switch result {
                 case .success(let url): pickerURL = url
-                case .failure(let error): pickerStatus = error.localizedDescription
+                case .failure(let error): pickerStatus = error.localizedDescription == "Selection cancelled" ? nil : error.localizedDescription
                 }
                 importing = false
             }
-        }.onReceive(timer) { _ in player.sync() }
+        }.onReceive(timer) { _ in
+            if player.playing || player.seeking { player.sync() }
+        }
+        .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
+        .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .onOpenURL { url in
             guard url.isFileURL else { return }
             requestOpen(url)
@@ -512,6 +559,96 @@ struct StudioView: View {
         .task { await runImportSmokeIfRequested() }
         #endif
     }
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Image(systemName: "waveform")
+                .font(.system(size: 30, weight: .medium))
+                .foregroundStyle(StudioTheme.accent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Start a session").font(.title2.bold())
+                Text("Open a soundtrack to play, edit its notes, or try a different instrument.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            Button { importing = true } label: {
+                Label("Open music or project", systemImage: "folder")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+            }
+            .buttonStyle(.borderedProminent).tint(StudioTheme.accent).disabled(player.busy)
+            Text("Genesis VGM / VGZ  ·  SNES SPC").font(.caption).foregroundStyle(.secondary)
+        }
+        .studioCard()
+    }
+
+    private var transport: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(player.hasSPC ? "SUPER NINTENDO" : player.score != nil ? "SEGA GENESIS" : "MUSIC FILE")
+                .font(.caption2.weight(.semibold)).tracking(1.4).foregroundStyle(.secondary)
+            Text(player.projectTitle.isEmpty ? player.filename : player.projectTitle)
+                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Slider(value: Binding(get: { scrub ?? player.position }, set: { value in
+                if scrub != nil { scrub = value } else { player.seek(value) }
+            }), in: 0...max(player.duration, 0.01), onEditingChanged: { editing in
+                if editing { scrub = player.position }
+                else if let target = scrub { scrub = nil; player.seek(target) }
+            }).accessibilityLabel("Playback position").disabled(player.busy)
+            HStack {
+                Text(StudioTheme.time(scrub ?? player.position))
+                Spacer()
+                Text(StudioTheme.time(player.duration))
+            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Button { player.toggle() } label: {
+                    Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill")
+                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+                }.buttonStyle(.borderedProminent).tint(StudioTheme.accent)
+                Button { scrub = nil; player.stop() } label: {
+                    Image(systemName: "stop.fill").frame(width: 36, height: 32)
+                }.buttonStyle(.bordered).accessibilityLabel("Stop")
+                Menu {
+                    Button("Export original WAV", systemImage: "square.and.arrow.up") {
+                        Task { share = await player.shareOriginal() }
+                    }
+                    if player.editedPreview {
+                        Button("Restore original playback", systemImage: "arrow.counterclockwise") { player.restoreOriginal() }
+                    }
+                } label: { Image(systemName: "ellipsis.circle").font(.title2).frame(minWidth: 44, minHeight: 44) }
+                .accessibilityLabel("Playback options")
+            }.disabled(player.busy)
+            if player.spcProfile?.isCapped == true {
+                Text("SPC playback is limited to five minutes.").font(.caption).foregroundStyle(.secondary)
+            }
+        }.studioCard()
+    }
+
+    private var workspaceActions: some View {
+        VStack(spacing: 10) {
+            if let score = player.score {
+                NavigationLink {
+                    PianoRoll(player: player, score: score).id(player.revision)
+                } label: {
+                    StudioActionRow(symbol: "rectangle.split.3x1", title: "Arrangement",
+                                    detail: "Edit notes and swap instruments")
+                }.accessibilityLabel("Open arrangement & piano roll")
+            } else if player.hasSPC {
+                NavigationLink {
+                    SPCInspection(player: player).id(player.revision)
+                } label: {
+                    StudioActionRow(symbol: "rectangle.split.3x1", title: "Arrangement",
+                                    detail: "Edit SNES notes and instruments")
+                }.accessibilityLabel("Open SNES arrangement")
+            } else if let message = player.editorMessage {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+            }
+            if !player.voices.isEmpty {
+                Button { showMixer = true } label: {
+                    StudioActionRow(symbol: "slider.horizontal.3", title: "Mixer",
+                                    detail: "\(player.voices.count) channels")
+                }
+            }
+        }.buttonStyle(.plain).disabled(player.busy)
+    }
+
 }
 
 struct MusicDocumentPicker: UIViewControllerRepresentable {

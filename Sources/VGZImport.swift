@@ -71,37 +71,50 @@ struct StudioImport {
         fileExtension.lowercased() == "vgmstudio" ? StudioProject.fileLimit : StudioProject.sourceLimit
     }
 
-    static func prepare(_ input: Data, fileExtension: String, title: String, to out: URL) throws -> Self {
+    struct Opened {
+        let score: FMScore?
+        let editorError: String?
+        let source: Data
+        let project: StudioProject?
+        let title: String
+        let profile: SPCPlaybackProfile?
+    }
+
+    static func open(_ input: Data, fileExtension: String, title: String) throws -> Opened {
         let isProject = fileExtension.lowercased() == "vgmstudio"
         guard !input.isEmpty, input.count <= limit(for: fileExtension) else {
             throw PlaybackError(message: isProject ? "Empty or oversized project" : "Empty or oversized music file")
         }
         let project: StudioProject?
         let restoredScore: FMScore?
-        if isProject {
-            (project, restoredScore) = try StudioProject.openAny(input)
-        } else {
-            project = nil
-            restoredScore = nil
-        }
+        if isProject { (project, restoredScore) = try StudioProject.openAny(input) }
+        else { project = nil; restoredScore = nil }
         let source = try project?.source ?? VGZImport.source(input, fileExtension: fileExtension)
         let title = project?.title ?? title
         if source.starts(with: SPCAnalysis.signature) {
-            let profile = try SPCPlaybackProfile.read(source)
-            return Self(render: try SPCStreamingExport.render(source, profile: profile, to: out),
-                        score: nil, editorError: nil, source: source, project: project, title: title, profile: profile)
+            return Opened(score: nil, editorError: nil, source: source, project: project,
+                          title: title, profile: try SPCPlaybackProfile.read(source))
         }
-        let render = try renderWAV(source, to: out)
         if let restoredScore {
-            return Self(render: render, score: restoredScore, editorError: nil, source: source,
-                        project: project, title: title, profile: nil)
+            return Opened(score: restoredScore, editorError: nil, source: source, project: project, title: title, profile: nil)
         }
         do {
-            return Self(render: render, score: try FMScore.parse(source), editorError: nil, source: source,
-                        project: project, title: title, profile: nil)
+            return Opened(score: try FMScore.parse(source), editorError: nil, source: source, project: project, title: title, profile: nil)
         } catch {
-            return Self(render: render, score: nil, editorError: error.localizedDescription, source: source,
-                        project: project, title: title, profile: nil)
+            return Opened(score: nil, editorError: error.localizedDescription, source: source, project: project, title: title, profile: nil)
         }
+    }
+
+    static func original(_ opened: Opened, to out: URL) throws -> RenderResult {
+        if let profile = opened.profile {
+            return try SPCStreamingExport.render(opened.source, profile: profile, to: out)
+        }
+        return try renderWAV(opened.source, to: out)
+    }
+
+    static func prepare(_ input: Data, fileExtension: String, title: String, to out: URL) throws -> Self {
+        let opened = try open(input, fileExtension: fileExtension, title: title)
+        return Self(render: try original(opened, to: out), score: opened.score, editorError: opened.editorError,
+                    source: opened.source, project: opened.project, title: opened.title, profile: opened.profile)
     }
 }

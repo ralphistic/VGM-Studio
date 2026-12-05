@@ -75,6 +75,19 @@ jobs:
           xcrun simctl boot "$device" || xcrun simctl list devices booted
           xcrun simctl bootstatus "$device" -b
           xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath sim-build -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 -resultBundlePath VGZSmoke.xcresult LIBRARY_SEARCH_PATHS="$PWD/vendor/sim/gme" test
+      - name: Extract iPhone design snapshots
+        if: always()
+        run: |
+          if [ -d VGZSmoke.xcresult ]; then
+            mkdir -p design-snapshots
+            xcrun xcresulttool export attachments --path VGZSmoke.xcresult --output-path design-snapshots || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: VGMStudio-iPhone-design-snapshots
+          path: design-snapshots
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:

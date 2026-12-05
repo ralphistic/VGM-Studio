@@ -7,9 +7,12 @@ final class VGZSmoke: XCTestCase {
         app.launch()
         let editor = app.buttons["Open arrangement & piano roll"]
         XCTAssertTrue(editor.waitForExistence(timeout: 40), app.debugDescription)
+        XCTAssertTrue(app.sliders["Playback position"].exists, app.debugDescription)
+        capture("Studio - loaded track")
         editor.tap()
         let all = app.buttons["All"]
         XCTAssertTrue(all.waitForExistence(timeout: 10), app.debugDescription)
+        capture("Studio - Genesis arrangement")
         all.tap()
         let selection = app.staticTexts["vgm.selection"]
         XCTAssertTrue(selection.exists)
@@ -17,5 +20,20 @@ final class VGZSmoke: XCTestCase {
         XCTAssertNotEqual(before, "1", "Expected one pitched note to show its pitch")
         app.buttons["vgm.transposeUp"].tap()
         XCTAssertNotEqual(selection.label, before, "Transposing should change the selected pitch")
+    }
+    func testWelcomeMakesImportAndLibraryObvious() {
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Open music or project"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.buttons["SoundFont library"].exists, app.debugDescription)
+        XCTAssertFalse(app.buttons["Play"].exists)
+        capture("Studio - welcome")
+    }
+
+    private func capture(_ name: String) {
+        let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        image.name = name
+        image.lifetime = .keepAlways
+        add(image)
     }
 }

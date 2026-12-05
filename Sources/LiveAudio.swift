@@ -17,6 +17,7 @@ final class LiveAudio {
     private var active = false
     private var mask: Int32 = 0
     let limit: Int
+    let voices: [String]
     private let spc: SPCPlaybackProfile?
     private let fadeFrame: Int?
     init(data: Data, seconds: Double, spc: SPCPlaybackProfile? = nil) throws {
@@ -25,6 +26,9 @@ final class LiveAudio {
         if let error { throw PlaybackError(message:String(cString:error)) }
         guard let handle else { throw PlaybackError(message:"No emulator") }
         emu = handle
+        voices = (0..<gme_voice_count(handle)).map { index in
+            gme_voice_name(handle,index).map { String(cString:$0) } ?? "Channel \(index+1)"
+        }
         sourceData = data
         limit = max(1,Int((seconds*44100).rounded()))
         self.spc = spc

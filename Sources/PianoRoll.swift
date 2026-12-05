@@ -13,6 +13,8 @@ struct PianoRoll: View {
     @State private var share: StudioShare?
     @State private var showBRR = false
     @State private var showSoundFont = false
+    @State private var showMixer = false
+    @State private var showLaneSizing = false
     @State private var focus: Int? = nil
     @State private var arrangement = true
     @State private var multi = false
@@ -22,7 +24,11 @@ struct PianoRoll: View {
     @State private var heightTrack: Int? = nil
     @State private var undoStack: [[FMNote]] = []
     @State private var redoStack: [[FMNote]] = []
-    private var visible: [FMNote] { player.editedNotes.filter{focus == nil || $0.channel == focus || (focus == 7 && $0.channel >= 8)} }
+    private var visible: [FMNote] {
+        guard let focus else { return player.editedNotes }
+        return player.editedNotes.filter { $0.channel == focus || (focus == 7 && $0.channel >= 8) }
+    }
+    private var canChangeSound: Bool { player.editedNotes.contains { selected.contains($0.id) && (0..<6).contains($0.channel) } }
     private var selectionLabel: String {
         guard selected.count == 1, let id = selected.first,
               let note = player.editedNotes.first(where: { $0.id == id }),
@@ -49,7 +55,8 @@ struct PianoRoll: View {
                     Image(systemName:player.playing ? "pause.fill":"play.fill").frame(width:28,height:30)
                 }.disabled(player.busy)
                 Button {player.stop()} label:{Image(systemName:"stop.fill").frame(width:24,height:30)}
-                Text(String(format:"%.2f / %.2f",player.position,seconds)).monospacedDigit().font(.caption)
+                Text(StudioTheme.time(player.position) + " / " + StudioTheme.time(seconds))
+                    .monospacedDigit().font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
                 Button("Fit"){fit+=1}
                 Toggle("Follow",isOn:$follow).toggleStyle(.button)
@@ -59,17 +66,13 @@ struct PianoRoll: View {
                 HStack(spacing:6) {
                     Button("All tracks"){focus=nil;selected=[]}.buttonStyle(.borderedProminent).tint(focus == nil ? .blue:.gray)
                     ForEach(Array(player.voices.enumerated()),id:\.offset){i,name in
-                        VStack(spacing:3){
-                            Button {focus=focus == i ? nil:i;selected=[]} label:{
-                                Text(name).font(.caption.bold()).foregroundStyle(focus == i ? .white:Color(trackColors[i%8]))
-                            }.buttonStyle(.borderedProminent).tint(focus == i ? Color(trackColors[i%8]):Color.gray.opacity(0.3))
-                            HStack(spacing:3) {
-                                Button("M"){player.mute(i)}.tint(player.muted.contains(i) ? .orange:.gray)
-                                Button("S"){player.solo(i)}.tint(player.soloed.contains(i) ? .yellow:.gray)
-                            }.buttonStyle(.bordered).font(.caption).disabled(!player.hasLive)
-                        }
+                        Button { focus = focus == i ? nil : i; selected = [] } label: {
+                            Text(name).font(.caption.weight(.semibold))
+                        }.buttonStyle(.bordered)
+                            .tint(focus == i ? StudioTheme.accent : .secondary)
+                            .accessibilityAddTraits(focus == i ? .isSelected : [])
                     }
-                    Button("Reset mix"){player.clearMix()}.font(.caption)
+
                 }
             }
             Picker("Tool",selection:$tool){ForEach(RollTool.allCases,id:\.self){Text($0.rawValue).tag($0)}}.pickerStyle(.segmented)
@@ -82,7 +85,7 @@ struct PianoRoll: View {
                 Spacer()
                 Text(selectionLabel).font(.caption.monospacedDigit()).accessibilityIdentifier("vgm.selection")
             }.buttonStyle(.bordered).font(.caption)
-            if arrangement {
+            if arrangement && showLaneSizing {
                 HStack {
                     Menu {
                         Button("All lanes"){heightTrack=nil}
@@ -101,17 +104,20 @@ struct PianoRoll: View {
                 .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:8))
                 .clipped()
             HStack {
-                Button("−1"){change(dp:-1)}
-                Button("+1"){change(dp:1)}.accessibilityIdentifier("vgm.transposeUp")
-                Button("←"){change(dt:-441)}
-                Button("→"){change(dt:441)}
-                Button("Delete",role:.destructive){
-                    let old=player.editedNotes;if player.playing{player.toggle()}
-                    player.editedNotes.removeAll{selected.contains($0.id)};record(old);selected=[]
+                if selected.isEmpty {
+                    Text("Tap a note to edit its pitch or sound.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Button("−1") { change(dp:-1) }.accessibilityLabel("Pitch down one semitone")
+                    Button("+1") { change(dp:1) }.accessibilityLabel("Pitch up one semitone")
+                        .accessibilityIdentifier("vgm.transposeUp")
+                    Menu("Change sound") {
+                        Button("Edit Genesis FM") { showInstruments = true }
+                        Button("Use an SNES instrument") { showBRR = true }
+                        Button("Assign SoundFont preset") { showSoundFont = true }
+                    }.disabled(!canChangeSound || player.busy)
                 }
-                Spacer()
-                Button("FM"){showInstruments=true}.disabled(!player.editedNotes.contains{selected.contains($0.id) && (0..<6).contains($0.channel)})
-                Button("Original"){player.restoreOriginal()}
+                Spacer(minLength: 2)
                 Menu("More") {
                     Button("Save editable project") { Task { share = await player.prepareExport(project: true) } }
                     Button("Export edited WAV") { Task { share = await player.prepareExport(project: false) } }
@@ -122,8 +128,6 @@ struct PianoRoll: View {
                         }.disabled(selected.isEmpty)
                         Button("Clear all SNES swaps", role: .destructive) { player.stop(); player.brrGroups = [] }
                     }
-                    Button("Assign SoundFont preset") { showSoundFont = true }
-                        .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
                     if !player.soundFont.groups.isEmpty {
                         Button("Clear SoundFont on selected notes") {
                             player.stop()
@@ -133,10 +137,21 @@ struct PianoRoll: View {
                             player.stop(); player.soundFont = SoundFontArrangement()
                         }
                     }
-                    Button("Preview SNES instrument swap") { showBRR = true }
-                        .disabled(!visible.contains { (0..<6).contains($0.channel) && selected.contains($0.id) })
+                    if !selected.isEmpty {
+                        Button("Nudge earlier") { change(dt:-441) }
+                        Button("Nudge later") { change(dt:441) }
+                        Button("Delete selected notes", role: .destructive) {
+                            let old = player.editedNotes
+                            if player.playing { player.toggle() }
+                            player.editedNotes.removeAll { selected.contains($0.id) }
+                            record(old); selected = []
+                        }
+                    }
+                    Button("Restore original playback") { player.restoreOriginal() }
                     Button("Reset all edits"){let old=player.editedNotes; if player.playing{player.toggle()};player.editedNotes=score.notes;record(old);selected=[]}
-                    if let url=player.output {ShareLink(item:url){Text("Export original WAV")}}
+                    Button("Export original WAV") { Task { share = await player.shareOriginal() } }
+                    Button(showLaneSizing ? "Hide track height" : "Track height") { showLaneSizing.toggle() }
+                    Button("Open mixer") { showMixer = true }
                 }.disabled(player.busy)
             }.buttonStyle(.bordered).font(.caption)
             if !player.soundFont.groups.isEmpty {
@@ -144,8 +159,15 @@ struct PianoRoll: View {
             }
             if player.busy {ProgressView(player.importStatus).font(.caption)}
             if let error=player.error {Text(error).font(.caption).foregroundStyle(.red)}
-            Text(arrangement ? "Tap lane name for height; drag to reorder. PSG M/S is grouped." : "Pinch around your fingers. Box selects notes; Pan scrolls.").font(.caption2).foregroundStyle(.secondary)
-        }.padding(8).navigationTitle("VGM Studio").navigationBarTitleDisplayMode(.inline)
+            Text(tool == .box ? "Drag a box around the notes you want." : tool == .pan ? "Drag to move around the timeline." : "Pinch to zoom. Drag a note to move it.").font(.caption2).foregroundStyle(.secondary)
+        }.padding(10).navigationTitle("Arrangement").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showMixer = true } label: { Image(systemName: "slider.horizontal.3") }
+                    .accessibilityLabel("Mixer")
+            }
+        }
+        .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .sheet(isPresented: $showSoundFont) { SoundFontSwapView(player: player, ids: selected) }
         .sheet(isPresented: $showBRR) { BRRReplacementView(player: player, ids: selected) }
@@ -235,7 +257,7 @@ final class RollCanvas: UIView, UIGestureRecognizerDelegate {
             if x>bounds.width-30 || x<left {ox=CGFloat(m.position)*sx-(bounds.width-left)*0.25;clamp()}
         }
         updatePlayhead()
-        if reset || !m.playing || reorderFrom != nil {setNeedsDisplay()}
+        if reset || previousModel == nil || reorderFrom != nil {setNeedsDisplay()}
         else if let old=previousModel, old.notes != m.notes || old.selected != m.selected || old.order != m.order || old.laneHeight != m.laneHeight || old.laneHeights != m.laneHeights || old.heightTrack != m.heightTrack || old.muted != m.muted || old.soloed != m.soloed || oldOffset != ox {setNeedsDisplay()}
     }
     private func updatePlayhead(){

@@ -797,3 +797,9 @@ require(bendBefore > 0 && abs(bendAfter / bendBefore - 2) < 0.17,
         "SoundFont playback did not follow a captured pitch bend: \(bendBefore) → \(bendAfter)")
 try FileManager.default.removeItem(at: sfNSDir)
 print("PASS: portable SNES SoundFont swaps, native-rate WAV and audible in-note pitch movement")
+
+let quickOpened = try StudioImport.open(gzipVGM, fileExtension: "vgz", title: "Quick open")
+require(quickOpened.score != nil && quickOpened.source == dualSource, "Metadata-only VGZ open lost the editable score")
+let quickSNES = try StudioImport.open(soundSPC, fileExtension: "spc", title: "Quick open")
+require(quickSNES.profile != nil && quickSNES.source == soundSPC, "Metadata-only SNES open lost the original profile")
+print("PASS: VGM/VGZ and SPC metadata can open without rendering a preview WAV")
