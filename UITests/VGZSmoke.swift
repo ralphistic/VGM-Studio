@@ -58,7 +58,7 @@ final class VGZSmoke: XCTestCase {
         XCTAssertFalse(app.buttons["Undo"].isEnabled)
         app.buttons["Tools"].tap()
         app.buttons["Browse notes"].tap()
-        let row = app.buttons.matching(identifier: "studio.note.row").firstMatch
+        let row = app.descendants(matching: .any).matching(identifier: "studio.note.row").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
         capture("Studio - accessible notes")
         row.tap()
@@ -174,9 +174,11 @@ final class VGZSmoke: XCTestCase {
         XCTAssertEqual(pitch.label, edited)
         app.buttons["More"].tap()
         app.buttons["Export edited WAV"].tap()
-        let wav = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Simulator Smoke - Edited")).firstMatch
-        XCTAssertTrue(wav.waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Save to Files")).firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        let caption = app.descendants(matching: .any).matching(identifier: "LP.CaptionBar.TopCaption").firstMatch
+        XCTAssertTrue(caption.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(caption.label.contains("Simulator Smoke - Edited"), app.debugDescription)
+        let saveToFiles = app.cells.matching(NSPredicate(format: "label == %@", "Save to Files")).firstMatch
+        XCTAssertTrue(saveToFiles.waitForExistence(timeout: 10), app.debugDescription)
         capture("Studio - edited WAV share")
     }
 

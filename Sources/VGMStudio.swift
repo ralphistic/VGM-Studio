@@ -174,7 +174,13 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             position = 0
             savedState = arrangementState
             importStatus = restored == nil ? "Loaded" : "Project restored"
-        } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
+        } catch {
+            let detail = error.localizedDescription
+            self.error = detail == "Wrong file type for this emulator"
+                ? "Couldn’t open this file. Choose a supported music file or a VGM Studio project."
+                : detail
+            importStatus = "Import failed"
+        }
     }
     func loadDemo() async {
         guard !busy else { return }
@@ -761,6 +767,7 @@ struct StudioView: View {
                 Button { player.toggle() } label: {
                     Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+                        .contentTransition(.identity).animation(nil, value: player.playing)
                 }.buttonStyle(.borderedProminent).tint(StudioTheme.primaryButton)
                 Button { scrub = nil; player.stop() } label: {
                     Image(systemName: "stop.fill").frame(width: 36, height: 32)
