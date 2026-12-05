@@ -45,6 +45,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var importStatus = "Ready"
     @Published var editedPreview = false
     private(set) var projectTitle = ""
+    @Published private(set) var savedProjectURL: URL?
     var hasTrack: Bool { sourceData != nil }
     private var spcAnalysisCache: SPCAnalysis?
     private var originalDuration = 0.0
@@ -146,6 +147,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             score = parsed
             editedNotes = restored?.notes ?? parsed?.notes ?? []
             projectTitle = imported.title
+            savedProjectURL = LocalProjects.contains(url) ? url : nil
             revision += 1
             editorMessage = imported.editorError
             editedPreview = false
@@ -215,16 +217,49 @@ struct StudioShareSheet: UIViewControllerRepresentable {
         if revision == startedRevision { spcAnalysisCache = analysis }
         return analysis
     }
+    private func safeFileName(_ title: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
+        let name = String(title.components(separatedBy: invalid).joined(separator: "_").prefix(100))
+        return name.isEmpty || name == "." || name == ".." ? "VGM Studio" : name
+    }
+
+    func saveToProjects() async -> Bool {
+        guard !busy else { return false }
+        let priorURL = savedProjectURL
+        let session = revision
+        do {
+            let staged: StudioShare
+            if hasSPC { staged = try await saveSPCProject() }
+            else {
+                guard let file = await prepareExport(project: true) else { return false }
+                staged = file
+            }
+            defer { try? FileManager.default.removeItem(at: staged.url.deletingLastPathComponent()) }
+            guard revision == session, !busy else { return false }
+            busy = true; importStatus = "Saving project…"; error = nil
+            defer { busy = false }
+            let saved = try await Task.detached(priority: .userInitiated) {
+                try LocalProjects.save(from: staged.url, replacing: priorURL)
+            }.value
+            savedProjectURL = saved
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
     func saveSPCProject() async throws -> StudioShare {
         guard let sourceData, hasSPC else { throw PlaybackError(message: "Open an SPC file first") }
         let project = StudioProject(title: projectTitle, source: sourceData, notes: [],
                                     muted: muted.sorted(), soloed: soloed.sorted(), spcPitch: spcShifts,
                                     spcTiming: spcTiming, fmGroups: fmGroups,
                                     soundFont: soundFont.groups.isEmpty ? nil : soundFont)
+        let fileName = safeFileName(projectTitle)
         let url = try await Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            let url = folder.appendingPathComponent("SNES - Editable Project.vgmstudio")
+            let url = folder.appendingPathComponent(fileName + ".vgmstudio")
             do { try project.encode().write(to: url, options: .atomic); return url }
             catch { try? FileManager.default.removeItem(at: folder); throw error }
         }.value
@@ -335,6 +370,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func prepareExport(project: Bool) async -> StudioShare? {
         guard !busy, let sourceData, let score else { return nil }
         let notes = editedNotes, title = projectTitle, mask = muteMask
+        let name = safeFileName(title)
         let settings = layout, muted = self.muted.sorted(), soloed = self.soloed.sorted()
         let groups = activeBRRGroups, sf = activeSoundFont
         busy = true; error = nil
@@ -345,9 +381,6 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
                 do {
-                    let invalid = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
-                    let cleaned = String(title.components(separatedBy: invalid).joined(separator: "_").prefix(100))
-                    let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "VGM Studio" : cleaned
                     if project {
                         let out = folder.appendingPathComponent(name + ".vgmstudio")
                         try StudioProject(title: title, source: sourceData, notes: notes, layout: settings, muted: muted, soloed: soloed, brrGroups: groups,
@@ -489,6 +522,8 @@ struct StudioView: View {
     @State private var forwardedURL: URL?
     @State private var confirmForwarded = false
     @State private var showMixer = false
+    @State private var showProjects = false
+    @State private var projectURL: URL?
     @State private var share: StudioShare?
     @State private var scrub: Double?
 
@@ -544,6 +579,9 @@ struct StudioView: View {
                     } else {
                         welcome
                     }
+                    Button { showProjects = true } label: {
+                        StudioActionRow(symbol: "folder", title: "Projects", detail: "Reopen your saved arrangements")
+                    }.buttonStyle(.plain).accessibilityLabel("Projects").disabled(player.busy)
                     NavigationLink {
                         SoundFontLibraryView(beforePlay: { player.stop() })
                     } label: {
@@ -598,6 +636,11 @@ struct StudioView: View {
         }.onReceive(timer) { _ in
             if player.playing || player.seeking { player.sync() }
         }
+        .sheet(isPresented: $showProjects, onDismiss: {
+            if let projectURL { self.projectURL = nil; requestOpen(projectURL) }
+        }) {
+            StudioProjectsView { projectURL = $0 }
+        }
         .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .onOpenURL { url in
@@ -614,7 +657,7 @@ struct StudioView: View {
             Text("Save the current arrangement first if you want to keep its edits.")
         }
         #if DEBUG
-        .task { await runImportSmokeIfRequested() }
+        .task { _ = Self.preparePickerFixture(); await runImportSmokeIfRequested() }
         .preferredColorScheme(ProcessInfo.processInfo.environment["VGM_STUDIO_UI_DARK"] == "1" ? .dark : nil)
         .dynamicTypeSize(ProcessInfo.processInfo.environment["VGM_STUDIO_UI_LARGE"] == "1"
                          ? DynamicTypeSize.accessibility2...DynamicTypeSize.accessibility5
@@ -636,7 +679,7 @@ struct StudioView: View {
                 Label("Open music or project", systemImage: "folder")
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
             }
-            .buttonStyle(.borderedProminent).tint(StudioTheme.accent).disabled(player.busy)
+            .buttonStyle(.borderedProminent).tint(StudioTheme.primaryButton).disabled(player.busy)
             Button { Task { await player.loadDemo() } } label: {
                 Label("Try the demo", systemImage: "music.note")
                     .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -667,7 +710,7 @@ struct StudioView: View {
                 Button { player.toggle() } label: {
                     Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-                }.buttonStyle(.borderedProminent).tint(StudioTheme.accent)
+                }.buttonStyle(.borderedProminent).tint(StudioTheme.primaryButton)
                 Button { scrub = nil; player.stop() } label: {
                     Image(systemName: "stop.fill").frame(width: 36, height: 32)
                 }.buttonStyle(.bordered).accessibilityLabel("Stop")

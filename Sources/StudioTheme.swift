@@ -8,6 +8,7 @@ enum StudioTheme {
             ? UIColor(red: 1, green: 0.68, blue: 0.60, alpha: 1)
             : UIColor(red: 0.66, green: 0.23, blue: 0.20, alpha: 1)
     })
+    static let primaryButton = Color(red: 0.66, green: 0.23, blue: 0.20)
     static func time(_ seconds: Double) -> String {
         let value = seconds.isFinite ? max(0, Int(seconds.rounded(.down))) : 0
         return String(format:"%d:%02d", value/60, value%60)

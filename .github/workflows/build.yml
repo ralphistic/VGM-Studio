@@ -60,6 +60,8 @@ jobs:
           cmake -S vendor/gme -B vendor/sim -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DGME_BUILD_SHARED=OFF -DGME_BUILD_STATIC=ON -DGME_BUILD_EXAMPLES=OFF -DGME_BUILD_TESTING=OFF -DGME_ZLIB=ON -DGME_YM2612_EMU=Nuked
           cmake --build vendor/sim --parallel 4
           xcodegen generate
+          /usr/libexec/PlistBuddy -c "Add UIFileSharingEnabled bool true" Config/Info.plist
+          /usr/libexec/PlistBuddy -c "Add LSSupportsOpeningDocumentsInPlace bool true" Config/Info.plist
       - name: Launch iPhone and exercise VGZ and SPC edits
         run: |
           device="$(xcrun simctl list devices available --json | python3 -c '

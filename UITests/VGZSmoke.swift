@@ -1,9 +1,11 @@
 import XCTest
 
 final class VGZSmoke: XCTestCase {
+    private static let compressedFixture = "H4sIAAAAAAACAwtLz1VoZWBgCGBkQAEdEWgCQLCVqxRM8yCJBRkwBjnUBwXIBzXwB5kwBrnUB4XIB7XwB1kwBnnUB0XIB3XwB9kwBvkwBMXIB/XwB21gD9pyIGiJUtCCliCND4kua4I0GIBkGgA4FAyoiQAAAA=="
+
     func testCompressedTrackOpensAndTransposes() {
         let app = XCUIApplication()
-        app.launchEnvironment["VGM_STUDIO_UI_FIXTURE"] = "H4sIAAAAAAACAwtLz1VoZWBgCGBkQAEdEWgCQLCVqxRM8yCJBRkwBjnUBwXIBzXwB5kwBrnUB4XIB7XwB1kwBnnUB0XIB3XwB9kwBvkwBMXIB/XwB21gD9pyIGiJUtCCliCND4kua4I0GIBkGgA4FAyoiQAAAA=="
+        app.launchEnvironment["VGM_STUDIO_UI_FIXTURE"] = Self.compressedFixture
         app.launch()
         let editor = app.buttons["Open arrangement & piano roll"]
         XCTAssertTrue(editor.waitForExistence(timeout: 40), app.debugDescription)
@@ -90,21 +92,72 @@ final class VGZSmoke: XCTestCase {
 
     private func tapPickedFile(_ title: String, app: XCUIApplication) {
         let titleQuery = NSPredicate(format: "label BEGINSWITH %@", title)
-        let row = app.staticTexts.matching(titleQuery).firstMatch
+        let files = app.collectionViews["File View"].firstMatch
+        let cell = files.cells.matching(titleQuery).firstMatch
+        let text = files.staticTexts.matching(titleQuery).firstMatch
+        let row = cell.waitForExistence(timeout: 3) ? cell : text
         if !row.waitForExistence(timeout: 8) {
-            let folder = app.staticTexts["VGM Studio Test Files"].firstMatch
+            let folder = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "VGM Studio Test Files")).firstMatch
             if !folder.isHittable {
                 let browse = app.buttons["Browse"].firstMatch
                 if browse.isHittable { browse.tap() }
                 let local = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "On My iPhone")).firstMatch
                 if local.waitForExistence(timeout: 5) && local.isHittable { local.tap() }
-                let directory = app.staticTexts["VGM Studio"].firstMatch
-                if directory.isHittable && !folder.isHittable { directory.tap() }
+                let directory = files.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "VGM Studio")).firstMatch
+                if directory.waitForExistence(timeout: 6) && directory.isHittable && !folder.isHittable { directory.tap() }
             }
             if folder.isHittable { folder.tap() }
         }
-        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
-        row.tap()
+        if cell.waitForExistence(timeout: 5) && cell.isHittable { cell.tap(); return }
+        guard text.waitForExistence(timeout: 8), text.isHittable else {
+            capture("Studio - Files selection failure")
+            return XCTFail("Cannot select \(title) from Files. \(app.debugDescription)")
+        }
+        text.tap()
+    }
+
+    func testSavedProjectReopensAfterRelaunchAndCanExport() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VGM_STUDIO_UI_FIXTURE"] = Self.compressedFixture
+        app.launch()
+        let arrangement = app.buttons["Open arrangement & piano roll"]
+        XCTAssertTrue(arrangement.waitForExistence(timeout: 30), app.debugDescription)
+        arrangement.tap()
+        let all = app.buttons["All"]
+        XCTAssertTrue(all.waitForExistence(timeout: 10), app.debugDescription)
+        all.tap()
+        let pitch = app.staticTexts["vgm.selection"]
+        let original = pitch.label
+        app.buttons["vgm.transposeUp"].tap()
+        let edited = pitch.label
+        XCTAssertNotEqual(original, edited)
+        app.buttons["More"].tap()
+        app.buttons["Save project"].tap()
+        let saved = app.alerts["Project saved"]
+        XCTAssertTrue(saved.waitForExistence(timeout: 15), app.debugDescription)
+        saved.buttons["OK"].tap()
+        app.terminate()
+
+        app.launchEnvironment.removeValue(forKey: "VGM_STUDIO_UI_FIXTURE")
+        app.launch()
+        let projects = app.buttons["Projects"]
+        XCTAssertTrue(projects.waitForExistence(timeout: 15), app.debugDescription)
+        projects.tap()
+        let project = app.buttons.matching(identifier: "projects.open").firstMatch
+        XCTAssertTrue(project.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(project.label.contains("Simulator Smoke"))
+        capture("Studio - saved projects")
+        project.tap()
+        XCTAssertTrue(arrangement.waitForExistence(timeout: 20), app.debugDescription)
+        arrangement.tap()
+        XCTAssertTrue(all.waitForExistence(timeout: 10), app.debugDescription)
+        all.tap()
+        XCTAssertEqual(pitch.label, edited)
+        app.buttons["More"].tap()
+        app.buttons["Export edited WAV"].tap()
+        let wav = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Simulator Smoke - Edited")).firstMatch
+        XCTAssertTrue(wav.waitForExistence(timeout: 20), app.debugDescription)
+        capture("Studio - edited WAV share")
     }
 
     func testDarkModeAndLargeTextFirstRun() {

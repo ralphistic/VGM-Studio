@@ -37,6 +37,7 @@ struct SPCInspection: View {
     @State private var editedAudio: AVAudioPlayer?
     @State private var export: StudioShare?
     @State private var rendering = false
+    @State private var savedHere = false
     @AppStorage("vgm.brr.library.v1") private var savedBRR = Data()
     @AppStorage("vgm.fm.library.v1") private var savedFM = Data()
     @State private var sampleSaved: String?
@@ -167,6 +168,9 @@ struct SPCInspection: View {
                 }
             }.tint(StudioTheme.accent)
         }
+        .alert("Project saved", isPresented: $savedHere) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Open it anytime from Projects.") }
         .onDisappear { editedAudio?.stop() }
         .onChange(of: selectedVoice) { _, _ in selected = nil; phraseStart = nil; pitchFocus = nil; dragPreview = nil }
         .task {
@@ -232,13 +236,22 @@ struct SPCInspection: View {
             Button("Play edited preview") { Task { await preview(play: true) } }.disabled(!hasEdits || rendering)
             if editedAudio != nil { Button("Stop edited preview") { editedAudio?.stop() } }
             Button("Export edited WAV") { Task { await preview(play: false) } }.disabled(!hasEdits || rendering)
-            Button("Save editable project") {
+            Button("Save project", systemImage: "tray.and.arrow.down") {
+                Task {
+                    guard !rendering else { return }
+                    rendering = true
+                    defer { rendering = false }
+                    savedHere = await player.saveToProjects()
+                    if let error = player.error { issue = error }
+                }
+            }.disabled(rendering || player.busy)
+            Button("Share editable copy", systemImage: "square.and.arrow.up") {
                 Task {
                     do { share = try await player.saveSPCProject() }
                     catch { issue = error.localizedDescription }
                 }
             }.disabled(rendering)
-            if rendering { ProgressView("Rendering the edited SPC…") }
+            if rendering { ProgressView("Working…") }
         }
     }
 

@@ -60,8 +60,6 @@ targets:
         OTHER_LDFLAGS: ['-lgme', '-lc++', '-lz']
       configs:
         Debug:
-          INFOPLIST_KEY_UIFileSharingEnabled: YES
-          INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) DEBUG'
   VGMStudioUITests:
     type: bundle.ui-testing

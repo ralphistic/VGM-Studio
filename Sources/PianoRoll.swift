@@ -17,6 +17,7 @@ struct PianoRoll: View {
     @State private var showInstruments = false
     @AppStorage("vgm.fm.library.v1") private var savedInstruments: Data = Data()
     @State private var share: StudioShare?
+    @State private var savedHere = false
     @State private var showBRR = false
     @State private var showSoundFont = false
     @State private var showMixer = false
@@ -72,8 +73,9 @@ struct PianoRoll: View {
             HStack {
                 Button { if player.playing {player.toggle()} else {Task{await player.playArrangement()}} } label:{
                     Image(systemName:player.playing ? "pause.fill":"play.fill").frame(width:28,height:30)
-                }.disabled(player.busy)
+                }.accessibilityLabel(player.playing ? "Pause arrangement" : "Play arrangement").disabled(player.busy)
                 Button {player.stop()} label:{Image(systemName:"stop.fill").frame(width:24,height:30)}
+                    .accessibilityLabel("Stop arrangement")
                 Text(StudioTheme.time(player.position) + " / " + StudioTheme.time(seconds))
                     .monospacedDigit().font(.subheadline).foregroundStyle(.secondary)
                 Spacer()
@@ -142,7 +144,12 @@ struct PianoRoll: View {
                 }
                 Spacer(minLength: 2)
                 Menu("More") {
-                    Button("Save editable project") { Task { share = await player.prepareExport(project: true) } }
+                    Button("Save project", systemImage: "tray.and.arrow.down") {
+                        Task { savedHere = await player.saveToProjects() }
+                    }
+                    Button("Share editable copy", systemImage: "square.and.arrow.up") {
+                        Task { share = await player.prepareExport(project: true) }
+                    }
                     Button("Export edited WAV") { Task { share = await player.prepareExport(project: false) } }
                     if !player.brrGroups.isEmpty {
                         Button("Clear swaps on selected notes") {
@@ -191,6 +198,9 @@ struct PianoRoll: View {
                     .accessibilityLabel("Mixer")
             }
         }
+        .alert("Project saved", isPresented: $savedHere) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Open it anytime from Projects.") }
         .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .sheet(isPresented: $showSoundFont) { SoundFontSwapView(player: player, ids: selected) }
