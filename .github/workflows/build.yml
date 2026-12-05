@@ -36,6 +36,7 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/VGMStudio.app Payload/
           test -f Payload/VGMStudio.app/VGMStudio
+          plutil -lint Payload/VGMStudio.app/PrivacyInfo.xcprivacy
           plist=Payload/VGMStudio.app/Info.plist
           ! /usr/libexec/PlistBuddy -c 'Print UIFileSharingEnabled' "$plist" 2>/dev/null
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$GITHUB_RUN_NUMBER"
@@ -78,6 +79,19 @@ jobs:
           xcrun simctl boot "$device" || xcrun simctl list devices booted
           xcrun simctl bootstatus "$device" -b
           xcodebuild -project VGMStudio.xcodeproj -scheme VGMStudio -configuration Debug -destination "platform=iOS Simulator,id=$device" -derivedDataPath sim-build -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 -resultBundlePath VGZSmoke.xcresult LIBRARY_SEARCH_PATHS="$PWD/vendor/sim/gme" test
+          app_data="$(xcrun simctl get_app_container "$device" com.ralphistic.vgmstudio data)"
+          python3 - "$app_data" <<'PY'
+          import pathlib, sys, wave
+          root = pathlib.Path(sys.argv[1])
+          files = list((root / "tmp").rglob("Simulator Smoke - Edited.wav"))
+          assert files, "Simulator did not retain the exported WAV"
+          with wave.open(str(max(files, key=lambda p: p.stat().st_mtime)), "rb") as audio:
+              samples = audio.readframes(audio.getnframes())
+              assert audio.getnchannels() == 2 and audio.getsampwidth() == 2
+              assert audio.getframerate() == 44100 and audio.getnframes() >= 44100
+              assert any(samples), "Edited WAV must not be silent"
+              print(f"SIM WAV: {audio.getnframes()} frames, {audio.getframerate()} Hz, stereo, nonzero PCM")
+          PY
       - name: Extract iPhone design snapshots
         if: always()
         run: |

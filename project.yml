@@ -6,7 +6,11 @@ targets:
   VGMStudio:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - path: Sources
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     info:
       path: Config/Info.plist
       properties:

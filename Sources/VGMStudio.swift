@@ -67,9 +67,20 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     @Published var soloed: Set<Int> = []
     var hasLive: Bool { live != nil }
     private var muteMask: Int32 { RollMath.mask(count:voices.count,muted:muted,soloed:soloed) }
+    private struct ArrangementState: Equatable {
+        let notes: [FMNote], layout: StudioLayout
+        let muted: Set<Int>, soloed: Set<Int>
+        let brr: [StudioBRRAssignment], fm: [StudioFMGroup]
+        let pitch: [Int:Int], timing: [Int:SPCTimingEdit], soundFont: SoundFontArrangement
+    }
+    private var savedState: ArrangementState?
+    private var arrangementState: ArrangementState {
+        ArrangementState(notes: editedNotes, layout: layout, muted: muted, soloed: soloed, brr: brrGroups,
+                         fm: fmGroups, pitch: spcShifts, timing: spcTiming, soundFont: soundFont)
+    }
     var hasArrangementEdits: Bool {
-        if let score { return score.notes != editedNotes || !brrGroups.isEmpty || !soundFont.groups.isEmpty }
-        return !spcShifts.isEmpty || !spcTiming.isEmpty || !fmGroups.isEmpty || !soundFont.groups.isEmpty
+        guard let savedState else { return false }
+        return arrangementState != savedState
     }
     func mute(_ i:Int) { if muted.contains(i) { muted.remove(i) } else { muted.insert(i) }; live?.setMask(muteMask) }
     func solo(_ i:Int) { soloed = RollMath.exclusiveSolo(soloed,i); live?.setMask(muteMask) }
@@ -161,6 +172,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
             liveNotes = nextLive == nil ? nil : parsed?.notes
             live?.setMask(muteMask)
             position = 0
+            savedState = arrangementState
             importStatus = restored == nil ? "Loaded" : "Project restored"
         } catch { self.error = error.localizedDescription; importStatus = "Import failed" }
     }
@@ -226,7 +238,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
     func saveToProjects() async -> Bool {
         guard !busy else { return false }
         let priorURL = savedProjectURL
-        let session = revision
+        let session = revision, snapshot = arrangementState
         do {
             let staged: StudioShare
             if hasSPC { staged = try await saveSPCProject() }
@@ -242,6 +254,7 @@ struct StudioShareSheet: UIViewControllerRepresentable {
                 try LocalProjects.save(from: staged.url, replacing: priorURL)
             }.value
             savedProjectURL = saved
+            savedState = snapshot
             return true
         } catch {
             self.error = error.localizedDescription
@@ -518,20 +531,28 @@ struct StudioView: View {
     @StateObject private var player = Player()
     @State private var importing = false
     @State private var pickerStatus: String?
-    @State private var pickerURL: URL?
-    @State private var forwardedURL: URL?
+    private enum NextOpen { case picker, file(URL) }
+    @State private var pendingOpen: NextOpen?
     @State private var confirmForwarded = false
     @State private var showMixer = false
     @State private var showProjects = false
+    @State private var showPrivacy = false
     @State private var projectURL: URL?
     @State private var share: StudioShare?
     @State private var scrub: Double?
 
-    private func requestOpen(_ url: URL) {
+    private func requestOpen(_ destination: NextOpen) {
         if player.hasArrangementEdits {
-            forwardedURL = url
+            pendingOpen = destination
             confirmForwarded = true
-        } else { openMusic(url) }
+        } else { proceedToOpen(destination) }
+    }
+
+    private func proceedToOpen(_ destination: NextOpen) {
+        switch destination {
+        case .picker: importing = true
+        case .file(let url): openMusic(url)
+        }
     }
 
     private func openMusic(_ url: URL) {
@@ -548,8 +569,14 @@ struct StudioView: View {
                                                    appropriateFor: nil, create: true)
             let dir = docs.appendingPathComponent("VGM Studio Test Files", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try StudioDemo.make().write(to: dir.appendingPathComponent("Playable Track.vgm"), options: .atomic)
-            try Data([0x76, 0x67, 0x6D]).write(to: dir.appendingPathComponent("Damaged Track.vgm"), options: .atomic)
+            let good = dir.appendingPathComponent("Playable Track.vgm")
+            let bad = dir.appendingPathComponent("Damaged Track.vgm")
+            if !FileManager.default.fileExists(atPath: good.path) {
+                try StudioDemo.make().write(to: good, options: .atomic)
+            }
+            if !FileManager.default.fileExists(atPath: bad.path) {
+                try Data([0x76, 0x67, 0x6D]).write(to: bad, options: .atomic)
+            }
             return dir
         } catch { return nil }
     }
@@ -589,6 +616,8 @@ struct StudioView: View {
                                         detail: "Import, audition and organise your sounds")
                     }
                     .buttonStyle(.plain).accessibilityLabel("SoundFont library").disabled(player.busy)
+                    Button("Privacy") { showPrivacy = true }
+                        .font(.footnote).padding(.horizontal, 4)
                     if player.busy {
                         ProgressView(player.importStatus)
                             .font(.footnote).padding(.horizontal, 4)
@@ -609,17 +638,12 @@ struct StudioView: View {
             .toolbar {
                 if player.hasTrack {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { importing = true } label: { Image(systemName:"folder") }
+                        Button { requestOpen(.picker) } label: { Image(systemName:"folder") }
                             .accessibilityLabel("Open music or project").disabled(player.busy)
                     }
                 }
             }
-        }.tint(StudioTheme.accent).sheet(isPresented: $importing, onDismiss: {
-            if let url = pickerURL {
-                pickerURL = nil
-                requestOpen(url)
-            }
-        }) {
+        }.tint(StudioTheme.accent).sheet(isPresented: $importing) {
             MusicDocumentPicker(startDirectory: {
                 #if DEBUG
                 return Self.preparePickerFixture()
@@ -627,34 +651,61 @@ struct StudioView: View {
                 return nil
                 #endif
             }()) { result in
-                switch result {
-                case .success(let url): pickerURL = url
-                case .failure(let error): pickerStatus = error.localizedDescription == "Selection cancelled" ? nil : error.localizedDescription
-                }
+                // UIKit can dismiss its presented picker before calling the delegate.
+                // Start the import from the callback, not from SwiftUI's onDismiss.
                 importing = false
+                switch result {
+                case .success(let url): openMusic(url)
+                case .failure(let error):
+                    if error.localizedDescription != "Selection cancelled" { pickerStatus = error.localizedDescription }
+                }
             }
         }.onReceive(timer) { _ in
             if player.playing || player.seeking { player.sync() }
         }
         .sheet(isPresented: $showProjects, onDismiss: {
-            if let projectURL { self.projectURL = nil; requestOpen(projectURL) }
+            if let projectURL { self.projectURL = nil; requestOpen(.file(projectURL)) }
         }) {
             StudioProjectsView { projectURL = $0 }
+        }
+        .sheet(isPresented: $showPrivacy) {
+            NavigationStack {
+                List {
+                    Section("Music stays on your device") {
+                        Text("VGM Studio processes music on this device. It doesn’t require an account, collect usage data, or send your files to the developer.")
+                    }
+                    Section("Saving and sharing") {
+                        Text("You choose which files to open and where to share exports. Projects you save in the app can be managed from Projects. Your file provider and device backup settings may keep their own copies.")
+                    }
+                }
+                .navigationTitle("Privacy")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showPrivacy = false } } }
+            }.tint(StudioTheme.accent)
         }
         .sheet(isPresented: $showMixer) { StudioMixer(player: player) }
         .sheet(item: $share) { item in StudioShareSheet(url: item.url) }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            requestOpen(url)
+            requestOpen(.file(url))
         }
-        .confirmationDialog("Open another file?", isPresented: $confirmForwarded, titleVisibility: .visible) {
-            Button("Open file") {
-                if let forwardedURL { openMusic(forwardedURL) }
-                forwardedURL = nil
+        .confirmationDialog("Save your changes?", isPresented: $confirmForwarded, titleVisibility: .visible) {
+            if player.score != nil || player.hasSPC {
+                Button("Save and continue") {
+                    if let pendingOpen {
+                        self.pendingOpen = nil
+                        Task {
+                            if await player.saveToProjects() { proceedToOpen(pendingOpen) }
+                        }
+                    }
+                }
             }
-            Button("Cancel", role: .cancel) { forwardedURL = nil }
+            Button("Continue without saving", role: .destructive) {
+                if let pendingOpen { proceedToOpen(pendingOpen) }
+                pendingOpen = nil
+            }
+            Button("Cancel", role: .cancel) { pendingOpen = nil }
         } message: {
-            Text("Save the current arrangement first if you want to keep its edits.")
+            Text("Save this arrangement to Projects before opening something else.")
         }
         #if DEBUG
         .task { _ = Self.preparePickerFixture(); await runImportSmokeIfRequested() }
@@ -675,7 +726,7 @@ struct StudioView: View {
                 Text("Open a soundtrack to play, edit its notes, or try a different instrument.")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
-            Button { importing = true } label: {
+            Button { requestOpen(.picker) } label: {
                 Label("Open music or project", systemImage: "folder")
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
             }

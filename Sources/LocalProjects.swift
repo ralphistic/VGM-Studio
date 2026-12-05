@@ -85,8 +85,8 @@ struct StudioProjectsView: View {
                     List {
                         ForEach(entries) { entry in
                             Button {
-                                dismiss()
                                 open(entry.url)
+                                dismiss()
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(entry.title).foregroundStyle(.primary)

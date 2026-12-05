@@ -82,11 +82,23 @@ final class VGZSmoke: XCTestCase {
         XCTAssertTrue(app.staticTexts["studio.importError"].waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(open.isEnabled, app.debugDescription)
         open.tap()
+        let selection = Date()
         tapPickedFile("Playable Track", app: app)
         let arrangement = app.buttons["Open arrangement & piano roll"]
         XCTAssertTrue(arrangement.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(app.buttons["Play"].exists, app.debugDescription)
         XCTAssertFalse(app.staticTexts["studio.importError"].exists, app.debugDescription)
+        let play = app.buttons["Play"]
+        if !play.isHittable { app.swipeUp() }
+        let ready = Date()
+        play.tap()
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), app.debugDescription)
+        let timing = XCTAttachment(string: String(format: "Picker interaction and load: %.2fs; Play to transport update: %.2fs",
+                                                   ready.timeIntervalSince(selection), Date().timeIntervalSince(ready)))
+        timing.name = "Studio - native import playback timing"
+        timing.lifetime = .keepAlways
+        add(timing)
+        app.buttons["Pause"].tap()
         capture("Studio - imported from native Files")
     }
 
@@ -157,6 +169,7 @@ final class VGZSmoke: XCTestCase {
         app.buttons["Export edited WAV"].tap()
         let wav = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Simulator Smoke - Edited")).firstMatch
         XCTAssertTrue(wav.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Save to Files")).firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         capture("Studio - edited WAV share")
     }
 
